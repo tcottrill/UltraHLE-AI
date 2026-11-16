@@ -515,14 +515,45 @@ void inifile_command(char *cmd)
     }
 }
 
+// The ROM header name is Shift-JIS: Japanese titles use half-width
+// katakana, one byte each (0xA1-0xDF). ULTRA.INI names those sections in
+// UTF-8 (U+FF61-U+FF9F), which any editor keeps; raw Shift-JIS bytes were
+// invalid UTF-8 and editors turned them into spaces, so the sections no
+// longer matched. Any other byte over 0x7F (StarCraft 64 beta's header is
+// junk) becomes the Latin-1 character of that value, so the whole ini is
+// valid UTF-8.
+static void inifile_sjistoutf8(const char *src,char *dst,int size)
+{
+    const unsigned char *s=(const unsigned char *)src;
+    int n=0;
+    for(;*s && n<size-4;s++)
+    {
+        if(*s>=0xA1 && *s<=0xDF)
+        {
+            unsigned c=0xFF61+(*s-0xA1);
+            dst[n++]=(char)0xEF;
+            dst[n++]=(char)(0x80|((c>>6)&0x3F));
+            dst[n++]=(char)(0x80|(c&0x3F));
+        }
+        else if(*s>=0x80)
+        {
+            dst[n++]=(char)(0xC0|(*s>>6));
+            dst[n++]=(char)(0x80|(*s&0x3F));
+        }
+        else dst[n++]=(char)*s;
+    }
+    dst[n]=0;
+}
+
 // reads global settings from ini file,
 // then adds cart specific settings (if cartname!=NULL)
 void inifile_read(char *cartnamep)
 {
     FILE *f1;
-    char  sectionorg[64];
-    char  section[64];
-    char  cartname[64];
+    char  sectionorg[128];
+    char  section[128];
+    char  cartname[128]; // the header name in UTF-8 (inifile_sjistoutf8)
+    char  cartraw[64];   // as in the header: older ini files used these bytes
     char  line[256];
     char  inifile[MAXFILE];
     char *p;
@@ -530,8 +561,10 @@ void inifile_read(char *cartnamep)
     int   sectionok;
     int   pass,bestlen=0;
 
-    strcpy(cartname,cartnamep);
-    _strlwr(cartname);
+    strncpy(cartraw,cartnamep,sizeof(cartraw)-1);
+    cartraw[sizeof(cartraw)-1]=0;
+    _strlwr(cartraw);
+    inifile_sjistoutf8(cartraw,cartname,sizeof(cartname));
 
     strcpy(inifile,init.rootpath);
     strcat(inifile,"ultra.ini");
@@ -586,7 +619,7 @@ void inifile_read(char *cartnamep)
         if(*p=='[')
         {
             p++;
-            for(i=0;i<63;i++)
+            for(i=0;i<(int)sizeof(section)-1;i++)
             {
                 if(*p==']' || !*p) break;
                 section[i]=*p++;
@@ -610,7 +643,7 @@ void inifile_read(char *cartnamep)
                 int   len=strlen(section);
                 while(*q==' ') q++;
                 while(len>0 && section[len-1]==' ') len--;
-                if(*q && strstr(cartname,section))
+                if(*q && (strstr(cartname,section) || strstr(cartraw,section)))
                 {
                     if(pass==0)
                     {
