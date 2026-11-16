@@ -275,7 +275,7 @@ typedef unsigned char       byte;
 #include "dlist.h"
 #include "slist.h"
 #include "zlist.h"
-#include "sound.h" // directsound
+#include "sound.h" // host audio output
 #include "lle.h"
 #include "pif.h"
 #include "flash.h"

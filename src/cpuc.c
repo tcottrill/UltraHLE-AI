@@ -1,4 +1,5 @@
 #include "ultra.h"
+#include "cpujit.h"
 #include "opdefs.h"
 #include <fenv.h>
 #include <float.h>
@@ -662,6 +663,8 @@ static int op_k0addr(dword opcode,int bytes,dword *ka)
     return(1);
 }
 
+static int hle_plainram(dword a);
+
 static void op_readmem(dword opcode,int bytes)
 {
     int a,x,*d;
@@ -678,11 +681,14 @@ static void op_readmem(dword opcode,int bytes)
         case  2: st.g[rt].q=cache_read16(ka); return;
         case  4: st.g[rt].q=(qword)(qint)(int)cache_read32(ka); return;
         case  8: st.g[rt].q=((qword)cache_read32(ka)<<32)|cache_read32(ka+4); return;
-        case 0x14: st.f[rt].d=cache_read32(ka); return; // LWC1
-        case 0x18: fpr_set64(rt,((qword)cache_read32(ka)<<32)|cache_read32(ka+4)); return; // LDC1
+        case 0x14: cpu_sidefx++; st.f[rt].d=cache_read32(ka); return; // LWC1
+        case 0x18: cpu_sidefx++; fpr_set64(rt,((qword)cache_read32(ka)<<32)|cache_read32(ka+4)); return; // LDC1
         }
     }
     a=op_memaddr(opcode);
+    // not the D-cache fast path: a side effect for cpu.c's wait-loop test,
+    // except HLE OS mode's integer loads from RDRAM (no cache model there)
+    if(st.lleos || bytes>8 || !hle_plainram((dword)a)) cpu_sidefx++;
     if(op_badaddr64(opcode,0,&a,op_sizemask(bytes)) || op_misaligned(a,op_sizemask(bytes),0)) return;
     if(physnone)
     {
@@ -839,10 +845,112 @@ static void op_mirepeat(dword a,int size,qword v,int length)
     if(length==1) mirep_put(a,v,1);
 }
 
+// HLE OS mode: an address in RDRAM through KSEG0/KSEG1, no hardware behind it
+static int hle_plainram(dword a)
+{
+    return((a&0xC0000000u)==0x80000000u && (a&0x1fffffffu)+8<=(dword)mem.ramsize);
+}
+
+// cpu.c's wait-loop test is running (spin_try): stores are compared with
+// what memory holds. Unoptimised code keeps its locals and return address
+// on the stack and rewrites them on every pass of a wait loop (BattleTanx:
+// Global Assault's func_8007A818 calls a slot search in its loop); a store
+// of the value already there changes nothing and is no side effect.
+int cpu_spinwatch;
+
+// HLE: a store that changes plain RDRAM during that test is logged with
+// the value it overwrote instead of counting as a side effect. The loop
+// still matches if every logged word holds its old value again when it is
+// back at its start (cpu_spinrestored): a lock's owner and count are set
+// and cleared on every pass of Clay Fighter 63 1/3's slot wait.
+#define SPINLOG_MAX 16
+static struct { dword a; int bytes; dword old; } spinlog[SPINLOG_MAX];
+static int spinlog_n;
+
+void cpu_spinlogreset(void)
+{
+    spinlog_n=0;
+}
+
+static dword spin_memread(dword a,int bytes)
+{
+    switch(bytes)
+    {
+    case 1: return(mem_vread8(a));
+    case 2: return(mem_vread16(a));
+    }
+    return(mem_vread32(a));
+}
+
+// log the word at a before it is written; 0 = can't (counts as a side effect)
+static int spin_logstore(dword a,int bytes)
+{
+    int i;
+    if(st.lleos || !hle_plainram(a) || (a&(bytes-1)) || bytes>4) return(0);
+    for(i=0;i<spinlog_n;i++) if(spinlog[i].a==a && spinlog[i].bytes==bytes) return(1);
+    if(spinlog_n>=SPINLOG_MAX) return(0);
+    spinlog[spinlog_n].a=a;
+    spinlog[spinlog_n].bytes=bytes;
+    spinlog[spinlog_n].old=spin_memread(a,bytes);
+    spinlog_n++;
+    return(1);
+}
+
+int cpu_spinrestored(void)
+{
+    int i;
+    for(i=0;i<spinlog_n;i++)
+        if(spin_memread(spinlog[i].a,spinlog[i].bytes)!=spinlog[i].old) return(0);
+    return(1);
+}
+
+// HLE OS calls a wait loop may make: osRecvMesg (14; the message it writes
+// is logged like a store), osSendMesg/osJamMesg (15), osGetThreadId (62).
+// What they change in the OS is compared by os_spinhash in spin_try.
+static int spin_patchok(dword opcode)
+{
+    if(st.lleos) return(0);
+    switch(OP_IMM(opcode))
+    {
+    case 14: return(!A1.d || spin_logstore(A1.d,4));
+    case 15: case 62: return(1);
+    }
+    return(0);
+}
+
+static int store_silent(dword opcode,int bytes)
+{
+    const int rt=OP_RT(opcode);
+    dword ka,v=(dword)st.g[rt].d;
+    if(st.lleos)
+    {
+        if(!op_k0addr(opcode,bytes,&ka)) return(0);
+        switch(bytes)
+        {
+        case 1: return(cache_read8(ka)==(v&0xff));
+        case 2: return(cache_read16(ka)==(v&0xffff));
+        case 4: return(cache_read32(ka)==v);
+        case 8: return(cache_read32(ka)==(dword)st.g[rt].d2[1] && cache_read32(ka+4)==v);
+        }
+        return(0);
+    }
+    ka=(dword)op_memaddr(opcode);
+    if(!hle_plainram(ka)) return(0);
+    switch(bytes)
+    {
+    case 1: return(mem_vread8(ka)==(v&0xff));
+    case 2: return(!(ka&1) && mem_vread16(ka)==(v&0xffff));
+    case 4: return(!(ka&3) && mem_vread32(ka)==v);
+    }
+    return(0);
+}
+
 static void op_writemem(dword opcode,int bytes)
 {
     int a,*d;
     dword pair[2],ka;
+    if(!cpu_spinwatch || (!store_silent(opcode,bytes) &&
+       (st.lleos || !spin_logstore((dword)op_memaddr(opcode),bytes)))) cpu_sidefx++;
     if(op_k0addr(opcode,bytes,&ka))
     { // the fast path (op_k0addr)
         const int rt=OP_RT(opcode);
@@ -1207,6 +1315,8 @@ static void cpu_pc64set(qword v)
     cpu_pc64=(v!=sext32((dword)v));
     cpu_pchi=(dword)(v>>32);
 }
+
+static void idle_slot(void);
 
 static void op_link(int r)
 {
@@ -2229,6 +2339,39 @@ static void op_mdsext(void)
     st.mhi.d2[1]=(int)st.mhi.d2[0]>>31;
 }
 
+// Side effects, counted for cpu.c's wait-loop test (spin_try): anything an
+// instruction does beyond changing the integer registers, HI/LO and the
+// PC from values it read out of plain RDRAM. Stores, loads that are not
+// the D-cache fast path (hardware registers, TLB, the cart latch), FPU,
+// COP0, CACHE, LL/SC, unaligned loads and stores, traps, patches and every
+// exception (lle.c) count. A stretch of code that counts none and comes
+// back to the same PC with the same registers can do nothing else until
+// an interrupt.
+qword cpu_sidefx;
+
+static int op_pure(int op)
+{
+    static unsigned char pure[0x100];
+    static int ready;
+    if(!ready)
+    {
+        // J JAL, branches, immediates, DADDI(U), likely branches; the
+        // loads and stores count for themselves in op_readmem/op_writemem
+        static const unsigned char ops[]={2,3,4,5,6,7,8,9,10,11,12,13,14,15,20,21,22,23,24,25,
+                                          32,33,35,36,37,39,55,40,41,43,63};
+        // shifts, JR JALR, SYNC, HI/LO, multiply/divide, arithmetic, logic, compares
+        static const unsigned char funcs[]={0,2,3,4,6,7,8,9,15,16,17,18,19,20,22,23,24,25,26,27,28,29,30,31,
+                                            32,33,34,35,36,37,38,39,42,43,44,45,46,47,56,58,59,60,62,63};
+        static const unsigned char regimm[]={0,1,2,3,16,17,18,19};
+        unsigned k;
+        for(k=0;k<sizeof(ops);k++) pure[ops[k]]=1;
+        for(k=0;k<sizeof(funcs);k++) pure[0x40+funcs[k]]=1;
+        for(k=0;k<sizeof(regimm);k++) pure[0x80+regimm[k]]=1;
+        ready=1;
+    }
+    return(pure[op&0xff]);
+}
+
 static void op_main(dword opcode)
 {
     int op,flag;
@@ -2237,6 +2380,7 @@ static void op_main(dword opcode)
     op=OP_OP(opcode);
     if(op==0) op=OP_FUNC(opcode)+0x40;
     else if(op==1) op=OP_RT(opcode)+0x80;
+    if(!op_pure(op) && !(cpu_spinwatch && op==OP_PATCH && spin_patchok(opcode))) cpu_sidefx++;
 
     // supervisor and user mode (LLE): COP0 and CACHE need Status.CU0 (else
     // coprocessor unusable, CE 0); without SX/UX the 64-bit instructions are
@@ -2808,24 +2952,18 @@ static int op_class(dword opcode)
 
 // LLE: the ares pipeline (see lle_pcnext). st.branchdelay is 1 while the
 // instruction running is a delay slot, st.branchto the address after it.
-static void c_execop_lle(dword opcode)
+static void c_pipeline_begin(void)
 {
-    const int   bd0=st.branchdelay;
-    const dword bt0=st.branchto;
-    const int   inslot=(bd0==1);
-
     icount++;
-    if(prof_opon)
-    {
-        int c=op_class(opcode);
-        prof_opclass=c;
-        prof_opcount[c]++;
-    }
-    if(inslot) lle_next64=lle_bt64?(((qword)lle_bthi<<32)|bt0):sext32(bt0);
-    else       lle_next64=cpu_pc64get()+4;
+    if(st.branchdelay==1) lle_next64=lle_bt64?(((qword)lle_bthi<<32)|st.branchto):sext32(st.branchto);
+    else lle_next64=cpu_pc64get()+4;
     lle_pcnext=(dword)lle_next64;
     lle_br=0;
-    op_main(opcode);
+}
+
+static void c_pipeline_end_lle(int bd0,dword bt0)
+{
+    const int inslot=(bd0==1);
     if(prof_opon) prof_opclass=OPC_PIPE;
     st.g[0].q=0;
     if(lle_jumped)
@@ -2877,6 +3015,53 @@ static void c_execop_lle(dword opcode)
     }
 }
 
+static void c_execop_lle(dword opcode)
+{
+    const int bd0=st.branchdelay;
+    const dword bt0=st.branchto;
+    const int idle=(bd0==1 && !opcode && bt0==st.pc-4); // cpu_idle: see idle_slot
+    c_pipeline_begin();
+    if(prof_opon)
+    {
+        int c=op_class(opcode);
+        prof_opclass=c;
+        prof_opcount[c]++;
+    }
+    op_main(opcode);
+    c_pipeline_end_lle(bd0,bt0);
+    if(idle) idle_slot();
+}
+
+static void c_pipeline_end_hle(void)
+{
+    // $zero: the handlers write their destination unconditionally (a load
+    // still reads, so its side effects and faults happen), and the result
+    // is discarded here, before the next instruction can read it
+    st.g[0].q=0;
+
+    if(lle_jumped)
+    { // LLE exception entry or ERET already set the PC
+        lle_jumped=0;
+        return;
+    }
+
+    st.pc+=4;
+
+    if(st.branchdelay>0)
+    {
+        if(!--st.branchdelay)
+        {
+            if(st.branchtype==BRANCH_RET && st.memiodetected)
+            {
+                hw_memio();
+                st.memiodetected=0;
+            }
+            cpu_notify_branch(st.branchto,st.branchtype);
+            st.pc=st.branchto;
+        }
+    }
+}
+
 void c_execop(dword opcode)
 {
     if(st.lleos)
@@ -2915,33 +3100,13 @@ void c_execop(dword opcode)
         }
     }
 #endif
-    op_main(opcode);
 
-    // $zero: the handlers write their destination unconditionally (a load
-    // still reads, so its side effects and faults happen), and the result
-    // is discarded here, before the next instruction can read it
-    st.g[0].q=0;
-
-    if(lle_jumped)
-    { // LLE exception entry or ERET already set the PC
-        lle_jumped=0;
-        return;
-    }
-
-    st.pc+=4;
-
-    if(st.branchdelay>0)
     {
-        if(!--st.branchdelay)
-        {
-            if(st.branchtype==BRANCH_RET && st.memiodetected)
-            {
-                hw_memio();
-                st.memiodetected=0;
-            }
-            cpu_notify_branch(st.branchto,st.branchtype);
-            st.pc=st.branchto;
-        }
+        const int idle=(st.branchdelay==1 && !opcode && st.branchto==st.pc-4);
+        op_main(opcode);
+
+        c_pipeline_end_hle();
+        if(idle) idle_slot();
     }
 }
 
@@ -2955,11 +3120,20 @@ static int op_fetchbad(void)
     return(1);
 }
 
-void c_exec(void)
+void c_execsingle(void)
 {
-    while(st.bailout>0)
-    {
         if(prof_opon) prof_opclass=OPC_FETCH;
+        // Reuse the validated line before looking up its tag again. KSEG0
+        // hits also publish this memo, so sequential fetches need one tag
+        // lookup per line. CACHE/reset, TLB and Status changes still guard it.
+        if((st.pc&~0x1Cu)==fetch_base && fetch_gen==lle_tlbgen &&
+           st.mmu[12].d==fetch_status && !cpu_pc64 && st.lleos)
+        {
+            c_execop_lle(fetch_words[(st.pc>>2)&7]);
+            st.bailout--;
+            if(st.breakpoints || st.dumpops) cpu_notify_pc(st.pc);
+            return;
+        }
         // LLE, kernel mode, an aligned KSEG0 PC: no TLB, no mode or RE
         // checks apply, so an I-cache hit is the whole fetch
         if(st.lleos && !cpu_pc64 && (st.pc&0xE0000003u)==0x80000000u &&
@@ -2971,20 +3145,8 @@ void c_exec(void)
                 c_execop_lle(op);
                 st.bailout--;
                 if(st.breakpoints || st.dumpops) cpu_notify_pc(st.pc);
-                continue;
+                return;
             }
-        }
-        // LLE, the PC still in the line of the last cached fetch (aligned:
-        // bits 1..0 are in the compare) with Status unchanged: the mode,
-        // TLB and alignment checks passed for this line then, so the word
-        // comes straight from it
-        if((st.pc&~0x1Cu)==fetch_base && fetch_gen==lle_tlbgen &&
-           st.mmu[12].d==fetch_status && !cpu_pc64 && st.lleos)
-        {
-            c_execop_lle(fetch_words[(st.pc>>2)&7]);
-            st.bailout--;
-            if(st.breakpoints || st.dumpops) cpu_notify_pc(st.pc);
-            continue;
         }
         if(cpu_pc64)
         { // a 64-bit PC (xkseg, xkphys...): the data access checks and TLB
@@ -2993,19 +3155,19 @@ void c_exec(void)
             {
                 lle_jumped=0;
                 st.bailout--;
-                continue;
+                return;
             }
             c_execop(physnone?0:cache_fetch((dword)pa));
             st.bailout--;
             cpu_notify_pc(st.pc);
-            continue;
+            return;
         }
         if((st.lleos && (st.mmu[12].d&0x18) && !(st.mmu[12].d&6) && op_fetchbad()) ||
            LLE_TLBMISS(st.pc,0) || op_misaligned(st.pc,3,0))
         { // instruction fetch missed or misaligned: the handler runs next
             lle_jumped=0;
             st.bailout--;
-            continue;
+            return;
         }
         if(st.lleos && cpu_re())
         { // Status.RE: ^4; the fast path above reads words unswapped
@@ -3018,5 +3180,200 @@ void c_exec(void)
         // the debugger's hook only when it has something to do: the call
         // for every instruction was 4% of the host's time
         if(st.breakpoints || st.dumpops) cpu_notify_pc(st.pc);
-    }
 }
+
+// The idle loop, found the way Mupen64Plus finds it (pure_interp.c
+// IS_RELATIVE_IDLE_LOOP / IS_ABSOLUTE_IDLE_LOOP): a taken branch or J to its
+// own address with a NOP in the delay slot (libultra's idle thread,
+// `for(;;);`; Conker's is func_100010F8 and took a third of the host's time).
+// Nothing in it changes anything, and in LLE mode interrupts are taken
+// between bursts, so when it executes the rest of the burst is counted as
+// run without running it: guest time (instructions, Count, the frame's
+// budget) advances exactly as if it had spun. cpu.c then stops running
+// bursts once the frame's budget is used up and sleeps until the retrace
+// (cpu_idle, lle_framedone, sync_checkretrace).
+// The burst ends where running it all would have: on the branch after an
+// even number of instructions, on its delay slot after an odd number, so the
+// interpreter and the recompiler leave the same state.
+// Only for games with a frame budget (lle_paced): without one nothing stops
+// guest time and it would run away.
+qword cpu_idle_ops;
+int   cpu_idle;   // the idle loop ran in the last burst
+dword cpu_idlepc; // its branch
+
+static void idle_skip(int keep);
+
+// cpu.c spin_try: the rest of the burst is counted, as idle_skip does
+void cpu_idlecredit(void)
+{
+    idle_skip(0);
+    cpu_idle=0; // idle_skip's flag is the branch-to-self loop's
+}
+
+// still in that loop? (an interrupt taken at the start of a burst leaves it)
+int cpu_idlestate(void)
+{
+    if(cpu_pc64) return(0);
+    if(st.pc==cpu_idlepc && !st.branchdelay) return(1);
+    return(st.pc==cpu_idlepc+4 && st.branchdelay==1 && st.branchto==cpu_idlepc);
+}
+
+static void idle_skip(int keep)
+{
+    int skip=st.bailout-keep;
+    cpu_idle=1;
+    if(skip<=0) return;
+    icount+=skip;
+    cpu_idle_ops+=skip;
+    st.bailout=keep;
+}
+
+// c_execop: a NOP has just run in the delay slot of a branch or jump to the
+// instruction before it, so the PC is on that branch again. Tested at the
+// slot and not at the branch because both words are known there, wherever
+// they lie: Conker's idle branch is the last word of an I-cache line and its
+// slot the first of the next. HLE OS mode too (the game's idle thread once
+// its set-up is done; thread 1 alone does not say so, it runs the set-up).
+// LLE only for games with a frame budget (lle_paced): without one nothing
+// stops guest time and it would run away. HLE has its own bound in cpu.c.
+static void idle_slot(void)
+{
+    if(st.branchdelay || cpu_pc64) return; // the slot faulted or left 32-bit space
+    if(st.breakpoints || st.dumpops || st.dumptrace) return;
+    if(st.lleos && !lle_paced()) return;
+    cpu_idlepc=st.pc;
+    // st.bailout still counts the slot: keep it, and the branch after it
+    // when that makes the instructions left odd
+    idle_skip(1+((st.bailout-1)&1));
+}
+
+#ifdef UHLE_X64_JIT
+// the same from a block that has just run the branch and its slot natively
+// (cpujit.cpp native_branch): st.pc is the branch again
+void cpu_jit_idle(void)
+{
+    if(!lle_paced()) return;
+    cpu_idlepc=st.pc;
+    idle_skip(st.bailout&1);
+}
+
+// ... and from a block whose last instruction was a NOP in a delay slot,
+// run through cpu_jit_advance: idle if the branch before it was taken to
+// itself, which shows as the PC being on that branch now
+void cpu_jit_idleat(dword branchpc)
+{
+    if(st.pc!=branchpc || st.branchdelay || cpu_pc64) return;
+    if(st.lleos && !lle_paced()) return;
+    cpu_idlepc=st.pc;
+    idle_skip(st.bailout&1);
+}
+#endif
+
+void c_exec(void)
+{
+    while(st.bailout>0) c_execsingle();
+}
+
+#ifdef UHLE_X64_JIT
+/* Nontrapping straight-line native instructions have no observable pipeline
+   work between them. Delay slots always use the very same finish as c_execop. */
+void cpu_jit_advance(int count)
+{
+    cpu_jit_native_ops+=count;
+    if(st.branchdelay || lle_jumped)
+    {
+        int bd0=st.branchdelay;
+        dword bt0=st.branchto;
+        /* Such a block contains exactly one instruction. */
+        if(st.lleos) { c_pipeline_begin(); c_pipeline_end_lle(bd0,bt0); }
+        else { icount++; c_pipeline_end_hle(); }
+    }
+    else
+    {
+        icount+=count;
+        if(st.lleos)
+        {
+            lle_next64=cpu_pc64get()+4*count;
+            lle_pcnext=(dword)lle_next64;
+            lle_br=0;
+            cpu_pc64set(lle_next64);
+        }
+        else st.pc+=4*count;
+        st.g[0].q=0;
+    }
+    st.bailout-=count;
+}
+
+/* An instruction the recompiler has no host code for (FPU, multiply and
+   divide, trapping arithmetic, unaligned loads and stores), run where it
+   stands in a block: the interpreter's instruction, pipeline and budget,
+   without a trip through the dispatcher and the fetch. */
+void cpu_jit_op(dword opcode)
+{
+    c_execop(opcode);
+    st.bailout--;
+    cpu_jit_inblock_ops++;
+}
+
+/* Where the pipeline's private state lives, for LLE blocks that keep it in
+   generated code (cpujit.cpp sync_*). The values written there are the ones
+   c_pipeline_begin/c_pipeline_end_lle leave after the same instructions. */
+void cpu_jit_statics(CpuJitStatics *s)
+{
+    s->icount=&icount;
+    s->next64=&lle_next64;
+    s->pcnext=&lle_pcnext;
+    s->br=&lle_br;
+    s->brto=&lle_brto;
+    s->brto64=&lle_brto64;
+    s->bt64=&lle_bt64;
+    s->bthi=&lle_bthi;
+}
+
+/* c_pipeline_end_lle's hardware hook after the delay slot of a JR $ra. */
+void cpu_jit_memio(void)
+{
+    hw_memio();
+    st.memiodetected=0;
+}
+
+void cpu_jit_branch(dword opcode,int taken,int kind)
+{
+    int bd0=st.branchdelay;
+    dword bt0=st.branchto;
+    if(st.lleos) c_pipeline_begin(); else icount++;
+    if(kind&4) op_jump(opcode,(kind&2)!=0,(kind&8)?OP_RS(opcode):-1);
+    else op_branch(opcode,taken,kind&1,(kind&2)!=0);
+    if(st.lleos) c_pipeline_end_lle(bd0,bt0); else c_pipeline_end_hle();
+    st.bailout--;
+    cpu_jit_native_ops++;
+    cpu_jit_branches++;
+}
+
+void cpu_jit_memory(dword opcode,int bytes,int write)
+{
+    int bd0=st.branchdelay;
+    dword bt0=st.branchto;
+    if(st.lleos) c_pipeline_begin(); else icount++;
+    if(write) op_writemem(opcode,bytes); else op_readmem(opcode,bytes);
+    if(st.lleos) c_pipeline_end_lle(bd0,bt0); else c_pipeline_end_hle();
+    st.bailout--;
+    cpu_jit_native_ops++;
+    cpu_jit_memory_ops++;
+}
+#endif
+
+#ifdef CPU_JIT_TEST
+/* Test-only snapshot of interpreter state outside State/State2. This never
+   enters the production save-state format. */
+void cpu_test_hidden(qword *p,int restore)
+{
+    int i=0,j;
+#define SNAP(v) do { if(restore) (v)=p[i++]; else p[i++]=(qword)(v); } while(0)
+    for(j=0;j<32;j++) SNAP(fpr_hi[j]);
+    SNAP(physnone); SNAP(cartlatched); SNAP(cartlatch); SNAP(cartlatchat); SNAP(icount);
+    SNAP(cpu_pc64); SNAP(cpu_pchi); SNAP(lle_pcnext); SNAP(lle_br); SNAP(lle_brto);
+    SNAP(lle_next64); SNAP(lle_brto64); SNAP(lle_bt64); SNAP(lle_bthi); SNAP(llbit);
+#undef SNAP
+}
+#endif

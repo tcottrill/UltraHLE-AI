@@ -13,6 +13,7 @@ extern "C" {
 #include "ui_linux.h"
 #include <X11/keysym.h>
 #include <mutex>
+#include <atomic>
 
 bool evdev_pad_raw(int slot, uint16_t* buttons, int* lx, int* ly, int* rx, int* ry,
                    int* lt, int* rt);
@@ -21,7 +22,12 @@ bool evdev_pad_raw(int slot, uint16_t* buttons, int* lx, int* ly, int* rx, int* 
 ** keyboard: padin.h key numbers (Windows virtual keys) set from X11 keysyms
 */
 
-static volatile unsigned char keydown[256];
+static std::atomic<unsigned char> keydown[256];
+
+void pad_linux_virtual_key(int key, bool down)
+{
+    if(key>0 && key<256) keydown[key]=down?1:0;
+}
 
 static int keysym_to_vk(unsigned long ks)
 {
@@ -59,7 +65,7 @@ void pad_linux_releaseall(void)
 
 int padin_key(int vk)
 {
-    return (vk>0 && vk<256) ? keydown[vk] : 0;
+    return (vk>0 && vk<256) ? keydown[vk].load() : 0;
 }
 
 void padin_joy(int *x,int *y,int *buttons)

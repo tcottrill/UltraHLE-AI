@@ -52,10 +52,45 @@ static void lle_raise(dword bit,int delay);
 static void lle_sireaddone(void);
 static qword lle_now(void);
 
+// Opt-in diagnostic for CPU/RSP/AI handoffs. Never touches the guest caches.
+void lle_audio_trace(const char *event,dword addr,dword len)
+{
+    static int enabled=-1;
+    static FILE *file;
+    dword hash=2166136261u,pa=addr&0x1fffffff,i;
+    if(enabled<0) { const char *s=getenv("UHLE_AUDIO_TRACE"); enabled=s && atoi(s); }
+    if(!enabled) return;
+    if(!file)
+    {
+        file=fopen("audio-timing.csv","w");
+        if(!file) { enabled=0; return; }
+        fprintf(file,"event,cpu,now,vi,pc,queued,addr,len,remaining,sp_status,sp_pc,rsp_audio,rsp_pending,hash\n");
+    }
+    if(len && len<=32768 && pa+len<=(dword)mem.ramsize)
+        for(i=0;i<len;i++) hash=(hash^mem.ram[pa+i])*16777619u;
+    fprintf(file,"%s,%llu,%llu,%d,%08X,%d,%08X,%u,%u,%08X,%03X,%d,%d,%08X\n",
+            event,st.cputime,lle_now(),st.retraces,st.pc,ai.cnt,addr,len,ai.len[0],
+            RSP[4],RSP2[0]&0xfff,rsp_audiotask,rsp_pending(),hash);
+}
+
 // countperop games: the CPU runs in step with real time, so a buffer ends
 // after its playing time in instructions, not at a retrace. TWINE queues
 // 448-byte buffers and refills on each AI interrupt; one per retrace fed a
 // third of the audio and the sound stuck.
+// Count ticks per instruction as a fraction: countperop, else 3/4
+// CPU overclock (Options > CPU Speed, `overclock N`): percent of the
+// console's CPU speed. An instruction costs that much less of the Count
+// register, so a frame holds more instructions while Count, the retrace
+// and the game's clock keep their pace: Mupen64Plus's CountPerOpDenomPot
+// idea (gopher64 raises the CPU clock to 125 MHz instead, which also
+// speeds Count up). The frame budget and the sleep stay, unlike
+// cpu_unthrottle; a host that can't run the larger budget gets the
+// retrace on its own clock as usual.
+int cpu_overclock=100;
+
+static int rate_num(void) { return((cart.countperop>0?cart.countperop:COUNT_NUM)*100); }
+static int rate_den(void) { return((cart.countperop>0?1:COUNT_DEN)*(cpu_overclock>=100?cpu_overclock:100)); }
+
 static int ai_timed(void)
 {
     return(cart.countperop>0);
@@ -65,7 +100,8 @@ static qword ai_duration(dword len)
 {
     dword rate=WAI[4]?48681812/(WAI[4]+1):0;
     if(!rate) return(1);
-    return((qword)(len/4)*46875000/rate/cart.countperop+1);
+    // Count ticks of the buffer, in instructions at the game's rate
+    return((qword)(len/4)*46875000/rate*rate_den()/rate_num()+1);
 }
 static int  dp_heldint; // DP interrupt held while DPC_STATUS.FREEZE is set
 static void tlb_remap(void);
@@ -82,11 +118,13 @@ static void ai_regs(void)
 static void ai_push(dword addr,dword len)
 {
     if(!len) return;
+    lle_audio_trace(ai.cnt==2?"push_full":"push",addr,len);
     if(ai.cnt<2) ai.cnt++;
     ai.addr[ai.cnt-1]=addr;
     ai.len[ai.cnt-1]=len;
     if(ai.cnt==1)
     {
+        lle_audio_trace("start",addr,len);
         slist_aiplay(addr,len);
         if(ai_timed()) ai.endtime=lle_now()+ai_duration(len);
     }
@@ -96,10 +134,15 @@ static void ai_push(dword addr,dword len)
 // the playing buffer ended: the next one, if queued, starts
 static void ai_next(void)
 {
+    lle_audio_trace("end",ai.addr[0],0);
     ai.len[0]=ai.len[1];
     ai.addr[0]=ai.addr[1];
     ai.cnt--;
-    if(ai.cnt) slist_aiplay(ai.addr[0],ai.len[0]);
+    if(ai.cnt)
+    {
+        lle_audio_trace("start",ai.addr[0],ai.len[0]);
+        slist_aiplay(ai.addr[0],ai.len[0]);
+    }
 }
 
 // countperop games, per burst: finished buffers leave the FIFO with an AI
@@ -171,10 +214,17 @@ static dword lle_countpervi(void)
 // (Flappy Bird scrolled in slow motion); countbase is the frame's start.
 // Count ticks for n instructions: 3/4, or countperop from ultra.ini
 // (Mupen64Plus CountPerOp)
+// countrate=N (ultra.ini): N ticks per instruction without countperop's
+// frame hold and CPU-timed AI. Dr. Mario 64 draws its falling capsule with
+// the CPU 13.5 ms (osGetTime, reset at each retrace) into the frame; at 3/4
+// that is ~840K instructions, about the host's whole retrace interval, and
+// whenever the retrace came first the capsule went into the other buffer
+// and flickered. countperop (any value) fixed it but the frame hold and
+// AI timing made the music crackle or stop.
 static qword lle_ticks(qword n)
 {
-    if(cart.countperop>0) return(n*cart.countperop);
-    return(n*COUNT_NUM/COUNT_DEN);
+    if(cart.countrate>0 && cart.countperop<=0) return(n*cart.countrate);
+    return(n*rate_num()/rate_den());
 }
 
 static dword lle_count(void)
@@ -184,13 +234,46 @@ static dword lle_count(void)
     return((dword)(lle.countbase+d));
 }
 
+#ifdef DRMARIO_DIAGNOSTICS
+dword lle_diagframecount(void) { return(lle_count()-(dword)lle.countbase); }
+int   lle_diagvis(void) { return(lle.vis); }
+#endif
+
 // countperop games: the CPU has run a whole frame and waits for the retrace
 // (sync.c), so VIs come after the same work on any host. Xena's scheduler
 // is set up by its first retrace message (every 2nd VI); a fast host ran
 // init past it into its first task, and the task thread read a null frame.
+// Paced: the CPU runs the instructions of one frame (Count ticks per VI at
+// the game's rate: 3/4 tick each = 62.5 million a second, or countperop),
+// then the emulator sleeps until the retrace is due. So a frame holds the
+// same work on any host fast enough and an idle game leaves the host idle.
+// Without it the CPU ran until the host's retrace, as many instructions as
+// the host managed, on a full core.
+// A host too slow for the budget: games with countperop= hold the VI back
+// until the frame has run (sync.c) and time their AI buffers in CPU time, so
+// they slow down; all other games get the retrace on the host's clock with
+// the frame cut short, as before, and their AI stays host-timed. hostpaced=1
+// (ultra.ini) turns the budget and the sleep off for a game; countrate=
+// games have them off too.
+// Unthrottle (Options menu, `unthrottle 1`): a test setting that lifts the
+// console's limits. No instruction budget (the CPU runs until the host's
+// retrace, as before the budget existed), no time charged for graphics
+// tasks, countperop games get their retrace on the host's clock. A game
+// that is slow on hardware shows what it does with a faster machine. The
+// emulator does not rest in this mode, and games that time their sound by
+// the CPU (countperop) play it fast.
+int cpu_unthrottle;
+
+int lle_paced(void)
+{
+    if(!st.lleos || cpu_unthrottle) return(0);
+    if(cart.countperop>0) return(1);
+    return(cart.countrate<=0 && !cart.hostpaced);
+}
+
 int lle_framedone(void)
 {
-    if(!st.lleos || cart.countperop<=0) return(0);
+    if(!lle_paced()) return(0);
     return(lle_ticks(lle_now()-lle.countref)>=lle_countpervi());
 }
 
@@ -202,9 +285,9 @@ static void lle_countretrace(void)
     // done (sync.c). Counting from the retrace made each frame about 6%
     // long, and Rogue Squadron ran at 56 VI/s with the audio sync holding
     // it there. More than a frame behind (a load, the debugger): restart.
-    if(cart.countperop>0)
+    if(lle_paced())
     {
-        qword frame=lle_countpervi()/cart.countperop;
+        qword frame=(qword)lle_countpervi()*rate_den()/rate_num();
         lle.countref+=frame;
         if(lle_now()-lle.countref>frame) lle.countref=lle_now();
     }
@@ -280,6 +363,7 @@ static void lle_irqfired(dword bit)
 static void lle_raise(dword bit,int delay)
 {
     int n=mibit(bit);
+    if(bit==MI_AI) lle_audio_trace("irq",0,0);
     if(delay<=0)
     {
         lle_irqfired(bit);
@@ -308,6 +392,7 @@ static void lle_clear(dword bit)
 void lle_exception(int code)
 {
     dword status=st.mmu[12].d;
+    cpu_sidefx++; // cpuc.c: no wait loop survives an exception
     dword cause =st.mmu[13].d;
 
     if(st.dumphw && code!=0)
@@ -1419,6 +1504,39 @@ int lle_mipending(dword bit)
     return((lle.mi_intr&bit)!=0);
 }
 
+static qword vi_ref;
+
+static void lle_viadvance(qword now)
+{
+    qword steps;
+    // Preserve the existing two half-lines per 5000 executed instructions.
+    // A shorter CPU/RSP slice must not accelerate this compatibility clock.
+    // This remains an approximation of VI timing, not a hardware scanline model.
+    if(now<vi_ref) vi_ref=now;
+    steps=(now-vi_ref)/CYCLES_BURST;
+    vi_ref+=steps*CYCLES_BURST;
+    RVI[4]=(dword)((RVI[4]+steps*2)%525);
+}
+
+// rdptime=1: when the current graphics task started, in CPU instructions.
+// The RDP draws while the RSP still works on the list, so its time counts
+// from the task's start, not from the FULL_SYNC that ends the list.
+static qword gfx_taskstart;
+
+void lle_gfxstart(void)
+{
+    gfx_taskstart=lle_now();
+}
+
+// CPU instructions the DP interrupt still has to wait for the RDP
+static int lle_rdpwait(void)
+{
+    // an RDP cycle (62.5 MHz) is 3/4 of a Count tick
+    qword need=(qword)(gfx_rdpcycles*3/4)*rate_den()/rate_num();
+    qword gone=lle_now()-gfx_taskstart;
+    return(need>gone?(int)(need-gone):0);
+}
+
 void lle_event(int ev)
 {
     switch(ev)
@@ -1433,7 +1551,22 @@ void lle_event(int ev)
         // freezes the DP around its graphics tasks; the DP interrupt
         // arriving while frozen left it with a black screen.
         if(RDP[3]&2) dp_heldint=1;
-        else lle_raise(MI_DP,RSP_TASK_DELAY+100);
+        // gfxtime (ultra.ini): the RSP and RDP take that many milliseconds
+        // of the game's time over a frame. Drawn at once, a game that paces
+        // itself by the end of its tasks and not by the retrace runs as
+        // fast as the CPU allows: Shadows of the Empire drew two frames per
+        // retrace (120 a second), each shown, and its menus flickered.
+        // rdptime=1 adds the RDP's own time, from the pixels the task
+        // covered (rdp.c gfx_rdpcycles); the longer of the two counts, so
+        // gfxtime stays a floor (Shadows' text screens cover few pixels and
+        // ran at 190 tasks a second on the model alone).
+        else
+        {
+            int fixed=cart.gfxtime>0?(int)((qword)cart.gfxtime*46875*rate_den()/rate_num()):0;
+            int model=cart.rdptime?lle_rdpwait():0;
+            if(cpu_unthrottle) fixed=model=0;
+            lle_raise(MI_DP,RSP_TASK_DELAY+100+(model>fixed?model:fixed));
+        }
         break;
     case OS_EVENT_SI: lle_raise(MI_SI,SI_DELAY); break;
     case OS_EVENT_PI: lle_raise(MI_PI,PI_DMA_DELAY); break;
@@ -1453,6 +1586,18 @@ void lle_event(int ev)
           // is the same buffer's other field.
             static dword shown;
             static int   age;
+#ifdef DRMARIO_DIAGNOSTICS
+            if(!strncmp(cart.title,"DR.MARIO 64",11) && mem.ramsize>=0x400000)
+            { // hash of the bottle rows (y 30..230), only in diagnostic builds
+                dword o=RVI[1]&0xffffff,h=2166136261u,g=2166136261u,*p; int n;
+                cache_swapdirty(0x3B5000,0x400000);
+                p=(dword *)(mem.ram+0x3B5000+30*640); for(n=200*640/4;n>0;n--) h=(h^*p++)*16777619u;
+                p=(dword *)(mem.ram+0x3DA800+30*640); for(n=200*640/4;n>0;n--) g=(g^*p++)*16777619u;
+                cache_swapdirty(0x3B5000,0x400000);
+                print("DIAG vi %i origin %06X A %08X B %08X cur %i gno %i pend %i\n",lle.vis,o,h,g,
+                    cache_read32(0x80088120),cache_read32(0x80088124),cache_read32(0x80088128));
+            }
+#endif
             if(RVI[1]-shown>=0x2000 || ++age>=6)
             {
                 int h=init.viewporthig?init.viewporthig:240;
@@ -1468,6 +1613,7 @@ void lle_event(int ev)
             rdp_cpupicture(RVI[1],RVI[2]&0xfff,init.viewporthig,(RVI[0]&3)==3?4:2);
         lle.vis++;
         RVI[4]=0;
+        vi_ref=st.cputime;
         lle_raise(MI_VI,0);
         { // every 2 emulated seconds: where the host's time went (timer.c)
             static int n;
@@ -1510,7 +1656,9 @@ void lle_burststart(int burst)
         rsptime=now;
         if(ran>30000) ran=30000;
         if(rsp_sliced())
-            rsp_runfor(cart.countperop>0?(int)(lle_ticks(ran)*4/3):(int)(ran*2/3));
+            // (an overclocked CPU runs more instructions in the RSP's time)
+            rsp_runfor(cart.countperop>0?(int)(lle_ticks(ran)*4/3)
+                                        :(int)(ran*2/3*100/(cpu_overclock>=100?cpu_overclock:100)));
     }
 
     for(n=0;n<6;n++)
@@ -1527,7 +1675,7 @@ void lle_burststart(int burst)
     lle_updatecause();
     lle_timer();
 
-    RVI[4]=(RVI[4]+2)%525; // VI_CURRENT keeps moving
+    lle_viadvance(now);
 
     lle_checkint();
 }
@@ -1553,6 +1701,7 @@ void lle_load(FILE *f1)
 {
     dword magic=0,size=0;
     int   i;
+    vi_ref=st.cputime; // preserve loaded VI_CURRENT, restart its fractional interval
     if(fread(&magic,1,4,f1)!=4 || magic!=LLE_STATEMAGIC) return;
     if(fread(&size,1,4,f1)!=4 || size!=sizeof(lle))
     {
@@ -1576,6 +1725,7 @@ void lle_load(FILE *f1)
 void lle_decide(int important,int importanttotal,int hasrescan)
 {
     memset(&lle,0,sizeof(lle));
+    vi_ref=st.cputime;
     si_readdram=0;
     cache_reset();
     cpu_pc64=0;

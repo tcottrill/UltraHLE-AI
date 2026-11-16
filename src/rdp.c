@@ -329,6 +329,7 @@ typedef struct
     int       view_y1;
     int       view_flipx;        // negative scale: the picture mirrored
     int       view_flipy;
+    int       nonear;            // .NoN microcode: no near clipping (x_depthclamp)
 
     // active colors
     byte      col[C_NUM][4];
@@ -945,6 +946,7 @@ void viewport(int rectmode)
     x_viewport(x0,y0,x1,y1);
     if(rectmode) x_viewflip(0,0);
     else         x_viewflip(rst.view_flipx,rst.view_flipy);
+    x_depthclamp(!rectmode && rst.nonear);
 
     // add to wirelist
     {
@@ -1442,7 +1444,7 @@ dword txt_calccrc(Tile *t)
     addr=t->membase+t->memy0*rl+madd;
     size=t->ys*rl;
 
-    st2.gfx_txtbytes+=size;
+    st2.gfx_txtbytes+=size; gfxwork.txtbytes+=size;
 
     // Hash every word (a texture is at most 4K of TMEM) so changes anywhere in
     // the image or palette reload it; only oversized loads fall back to
@@ -3354,6 +3356,169 @@ void wireprims(void)
     debugdrawmode();
 }
 
+/****************************************************************************
+** Work tally of the running graphics task (rdp.h GfxWork)
+*/
+
+GfxWork gfxwork;
+
+// area of the polygon pt[0..n-1] inside the scissor (Sutherland-Hodgman
+// against the four sides, then the shoelace sum)
+static double work_area(const double (*pt)[2],int n)
+{
+    double a[16][2],b[16][2],lim[4],area=0;
+    int    side,i,m;
+    lim[0]=0; lim[1]=rst.scissorwid>0?rst.scissorwid:320;
+    lim[2]=0; lim[3]=rst.scissorhig>0?rst.scissorhig:240;
+    if(n<3 || n>8) return(0);
+    for(i=0;i<n;i++) { a[i][0]=pt[i][0]; a[i][1]=pt[i][1]; }
+    for(side=0;side<4 && n>=3;side++)
+    {
+        const int    ax=side>>1;          // 0: x, 1: y
+        const double s=(side&1)?-1.0:1.0; // inside: s*(v-lim)>=0
+        m=0;
+        for(i=0;i<n;i++)
+        {
+            const double *p=a[i],*q=a[(i+1)%n];
+            double dp=s*(p[ax]-lim[side]),dq=s*(q[ax]-lim[side]);
+            if(dp>=0) { b[m][0]=p[0]; b[m][1]=p[1]; m++; }
+            if((dp>=0)!=(dq>=0))
+            {
+                double t=dp/(dp-dq);
+                b[m][0]=p[0]+t*(q[0]-p[0]); b[m][1]=p[1]+t*(q[1]-p[1]); m++;
+            }
+        }
+        n=m;
+        for(i=0;i<n;i++) { a[i][0]=b[i][0]; a[i][1]=b[i][1]; }
+    }
+    for(i=0;i<n;i++) area+=a[i][0]*a[(i+1)%n][1]-a[(i+1)%n][0]*a[i][1];
+    return(fabs(area)*0.5);
+}
+
+// the cycle type as the game last set it (the raw other-mode word:
+// rst.s_cycles follows only when the mode is next applied)
+static int work_mode(void)
+{
+    return((int)FIELD(rst.other0[0],20,2));
+}
+
+static void work_poly(const double (*pt)[2],int n)
+{
+    gfxwork.px[work_mode()]+=work_area(pt,n);
+}
+
+static void work_rect(const TexRect *tr)
+{
+    double pt[4][2],x0=tr->x0,y0=tr->y0; // x0,y0: the lower right corner
+    if(work_mode()>=2) { x0+=1; y0+=1; }  // copy and fill include that edge
+    pt[0][0]=tr->x1; pt[0][1]=tr->y1;
+    pt[1][0]=x0;     pt[1][1]=tr->y1;
+    pt[2][0]=x0;     pt[2][1]=y0;
+    pt[3][0]=tr->x1; pt[3][1]=y0;
+    work_poly(pt,4);
+    gfxwork.rects++;
+}
+
+static void work_tri(const Primitive *p)
+{
+    double pt[3][2];
+    int    i;
+    gfxwork.tri_out++;
+    for(i=0;i<3 && rst.gamevpset;i++)
+    {
+        const Vertex *c=p->c[i];
+        float w=c->pos[2];
+        if(w<=0.0f) break;
+        pt[i][0]= c->pos[0]/w*rst.gamevp[0]+rst.gamevp[2];
+        pt[i][1]=-c->pos[1]/w*rst.gamevp[1]+rst.gamevp[3];
+    }
+    if(i<3) gfxwork.tri_noarea++;
+    else work_poly(pt,3);
+}
+
+// RDP time model (ultra.ini rdptime=1). The RDP fills pixels at a rate set
+// by its cycle type and by RDRAM, which it reads and writes a span at a
+// time: nominally one pixel per clock in 1-cycle mode, one per two clocks
+// in 2-cycle mode, four per clock in copy mode and two per clock in fill
+// mode. The textured, z-buffered, blended pixel of a game costs several
+// times the nominal clock because of the memory traffic (z and colour
+// read and written back). These costs are estimates, not measurements:
+// 4 and 6 cycles put Episode I Racer's race (280,000 pixels a task) and
+// Rogue Squadron (380,000) near the frame rates the console shows.
+// `rdpscale N` scales the whole sum for calibration.
+#define RDP_CYC_1CYCLE  4.0   // per pixel
+#define RDP_CYC_2CYCLE  6.0
+#define RDP_CYC_COPY    1.0
+#define RDP_CYC_FILL    0.5
+#define RDP_CYC_TRI     60.0  // per triangle: edge and attribute setup
+#define RDP_CYC_RECT    20.0
+#define RDP_CYC_TEXBYTE 0.125 // texture loads into TMEM
+#define RDP_CYC_MAX     15625000.0 // a quarter second: a bad area can't hang the game
+double gfx_rdpcycles;
+// *** HACK *** HACK *** HACK ***
+// rdpscale (ultra.ini, per game) multiplies the RDP time model's result by
+// a percentage with NO hardware basis. It exists to push one game to the
+// frame rate the console shows while the real cause of the missing time
+// is not modelled (most likely CPU time: the emulated CPU is charged a
+// flat 1.5 cycles an instruction, with no cache-miss cost). A game that
+// needs rdpscale is a game whose timing is WRONG somewhere else. Remove
+// the ini line, and this key, when per-instruction and cache-miss CPU
+// costs are in. Used by: Shadows of the Empire.
+int    gfx_rdpscale=100;
+
+// *** HACK *** on the hack: rdpscaleif=ADDR:VALUE (ultra.ini) makes the
+// game's rdpscale count only while the RDRAM word at ADDR holds VALUE,
+// i.e. it reads one of the GAME'S OWN VARIABLES, for one ROM version.
+// Shadows of the Empire (V1.2): the word at 800E6B10 is the high half of
+// the double that selects its frame step, BFF00000 (-1.0) in levels
+// (measured frame time) and positive (a fixed 1/60 s) in the intro and
+// menus, which the fudge factor slowed to half speed. On another ROM
+// version the word won't match and the factor never counts.
+static int rdpscale_now(void)
+{
+    if(cart.rdpscale<=0) return(gfx_rdpscale);
+    if(cart.rdpscaleif[0])
+    {
+        dword a=cart.rdpscaleif[0]&0x1ffffffc;
+        if(a+4>(dword)mem.ramsize || *(dword *)(mem.ram+a)!=cart.rdpscaleif[1]) return(100);
+    }
+    return(cart.rdpscale);
+}
+
+// UHLE_GFX_TRACE=1: one line per finished task in gfx-tasks.csv. rsp is
+// the RSP interpreter's instruction count since the last task (rspgfx=1;
+// audio it ran in between is in there too).
+void gfxwork_emit(void)
+{
+    static int   enabled=-1;
+    static FILE *file;
+    static unsigned long long lastrsp;
+    extern unsigned long long rsp_cxd4_ran(void);
+    unsigned long long rsp=rsp_cxd4_ran();
+    gfx_rdpcycles=(gfxwork.px[0]*RDP_CYC_1CYCLE+gfxwork.px[1]*RDP_CYC_2CYCLE+
+                   gfxwork.px[2]*RDP_CYC_COPY+gfxwork.px[3]*RDP_CYC_FILL+
+                   (gfxwork.tri_out+gfxwork.rawtris)*RDP_CYC_TRI+gfxwork.rects*RDP_CYC_RECT+
+                   gfxwork.txtbytes*RDP_CYC_TEXBYTE)*rdpscale_now()/100.0; // HACK: see above
+    if(gfx_rdpcycles>RDP_CYC_MAX) gfx_rdpcycles=RDP_CYC_MAX;
+    if(enabled<0) { const char *e=getenv("UHLE_GFX_TRACE"); enabled=e && atoi(e); }
+    if(enabled && !file)
+    {
+        file=fopen("gfx-tasks.csv","w");
+        if(!file) enabled=0;
+        else fprintf(file,"vi,cputime,cmds,vtx,tri_in,tri_out,tri_noarea,rects,rawtris,txtbytes,px1,px2,pxcopy,pxfill,rsp,rdpcycles\n");
+    }
+    if(enabled)
+    {
+        fprintf(file,"%i,%llu,%u,%u,%u,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.0f,%llu,%.0f\n",
+                rst.retraces,(unsigned long long)st.cputime,gfxwork.cmds,gfxwork.vtx,gfxwork.tri_in,
+                gfxwork.tri_out,gfxwork.tri_noarea,gfxwork.rects,gfxwork.rawtris,gfxwork.txtbytes,
+                gfxwork.px[0],gfxwork.px[1],gfxwork.px[2],gfxwork.px[3],rsp-lastrsp,gfx_rdpcycles);
+        fflush(file);
+    }
+    lastrsp=rsp;
+    memset(&gfxwork,0,sizeof(gfxwork));
+}
+
 void rdp_fillrect(TexRect *tr)
 {
     Primitive *p,*p2;
@@ -3490,6 +3655,7 @@ void rdp_fillrect(TexRect *tr)
     }
 
     st2.gfx_tris+=2;
+    work_rect(tr);
 }
 
 // The s (or t) values the RDP samples for a texture rectangle w pixels wide
@@ -3830,6 +3996,7 @@ void rdp_texrect(TexRect *tr)
     }
 
     st2.gfx_tris+=2;
+    work_rect(tr);
 }
 
 // S2DEX sprite: a textured quad with corners ul,ur,lr,ll in screen pixels
@@ -3867,6 +4034,12 @@ void rdp_texquad(const float *x,const float *y,const float *s,const float *t)
         p->c[i%3]=v[order[i]];
     }
     st2.gfx_tris+=2;
+    {
+        double pt[4][2];
+        for(i=0;i<4;i++) { pt[i][0]=x[i]; pt[i][1]=y[i]; }
+        work_poly(pt,4);
+        gfxwork.rects++;
+    }
 }
 
 // the display list's G_MV_VIEWPORT, kept for rtt_end
@@ -3940,6 +4113,17 @@ void rdp_viewport(float xm,float ym,float xa,float ya)
 int rdp_viewmirrored(void)
 {
     return(rst.view_flipx!=rst.view_flipy);
+}
+
+// the running microcode is a .NoN one (no near-plane clipping): the next
+// viewport() call sets GL depth clamping for 3D triangles
+void rdp_setnonear(int on)
+{
+    on=on?1:0;
+    if(on==rst.nonear) return;
+    if(rst.prtabi!=rst.last_prtabi) flushprims();
+    rst.nonear=on;
+    rst.rectmode=-1; // viewport() skips when the draw mode is unchanged
 }
 
 static void settexturetile(int tile)
@@ -4057,6 +4241,7 @@ void rdp_tri(int *vind)
     p->wirecolor=rst.debugwirecolor;
 
     st2.gfx_tris++;
+    work_tri(p);
 }
 
 // assign new vertices to rdp vertices first..(first+num-1)
@@ -6466,10 +6651,33 @@ static void swap(void);
 
 static int cpupic_quiet; // retraces since the RDP's last frame (rdp_cpupicture)
 
+// Who presents, for the perf: report (timer.c): 0 other, 1 a new color
+// image while a frame waits, 2 a frame end on another buffer, 3 the gfx
+// thread, 4 the VI origin, 5 a frame nobody asked for after 3 retraces,
+// 6 the VI's picture from RDRAM (rdp_showvi).
+int rdp_presentwho,rdp_presents[7];
+
+// UHLE_PRESENT_TRACE=<retrace>: from that retrace on, log 400 of the events
+// that decide when a frame is shown (color image changes, frame ends, VI
+// origin writes, presents), to see what presents a frame twice.
+static void ptrace(const char *what,dword a,dword b)
+{
+    static int from=-2,left=400;
+    if(from==-2) { const char *e=getenv("UHLE_PRESENT_TRACE"); from=e?atoi(e):-1; }
+    if(from<0 || left<=0 || rst.retraces<from) return;
+    left--;
+    print("ptrace: vi %i %s %08X %08X pending %i %08X tris %i\n",rst.retraces,what,a,b,
+          rst.presentpending,rst.pendingcbuf,rst.tris);
+}
+
 // shows the frame waiting in rst.pendingcbuf
 void rdp_present(void)
 {
+    int who=rdp_presentwho;
+    rdp_presentwho=0;
     if(!rst.presentpending) return;
+    rdp_presents[who<7?who:0]++;
+    ptrace("present",(dword)who,rst.pendingcbuf);
     rst.presentpending=0;
     cpupic_quiet=0;
     prof_begin(PROF_PRESENT);
@@ -6487,9 +6695,13 @@ void rdp_present(void)
     if(cart.fbwrite) rdp_fbwrite();
 }
 
+// pictures put on screen: the status bar's FPS (cpu.c cpu_updatestats)
+int rdp_framesshown;
+
 static void swap(void)
 {
     x_finish();
+    rdp_framesshown++;
 
     st.doframesync=1;
 
@@ -6519,7 +6731,11 @@ static void opendisplay(void)
     x_init();
     //x_open(NULL,NULL,init.gfxwid,init.gfxhig,2,1);
       {
-         x_open(NULL,NULL,init.gfxwid,init.gfxhig,2,1);
+         // No swap interval: the emulator paces frames itself (sync.c), and
+         // a swap that waits for the monitor does it on the emulation
+         // thread. Shadows of the Empire presents 60 times a second and
+         // spent 11 to 15 ms in each, two thirds of the CPU's time.
+         x_open(NULL,NULL,init.gfxwid,init.gfxhig,2,0);
       }
     rst.fullscreen=1;
 
@@ -6845,13 +7061,41 @@ static int rtt_toram(void)
     h=rst.rtt_maxy>0?rst.rtt_maxy:w*3/4;
     if(h>rst.rtt_h) h=rst.rtt_h;
     if(vifb.valid && vifb.addr==rst.rtt_addr)
-    { // vifb=1: the rows drawn in, and the target keeps its picture
+    { // vifb=1: the rows drawn in, and the target keeps its picture.
+      // A display list's rows aren't tracked (only raw commands' are): all
+      // of it goes back. Dr. Mario 64 draws the falling capsule with the
+      // CPU in the frame the RDP has just finished (decomp:
+      // dm_draw_capsel_by_cpu_tentative), which the VI then shows.
+        if(!rawshade) vifb_drawn(0,vifb.rows-1);
         vifb_toram();
+#ifdef DRMARIO_DIAGNOSTICS
+        if(!strncmp(cart.title,"DR.MARIO 64",11) && mem.ramsize>=0x400000 &&
+           (vifb.addr==0x3B5000 || vifb.addr==0x3DA800))
+        { dword h=2166136261u,*p=(dword *)(mem.ram+vifb.addr+30*640); int n;
+          for(n=200*640/4;n>0;n--) h=(h^*p++)*16777619u;
+          { extern dword lle_diagframecount(void); extern int lle_diagvis(void);
+          print("DIAG toram %06X %08X cur %i pend %i vi %i at %u us\n",vifb.addr,h,
+              cache_read32(0x80088120),cache_read32(0x80088128),lle_diagvis(),(unsigned)((qword)lle_diagframecount()*8/375)); } }
+#endif
         img=cover=NULL;
         h=0;
     }
     else
     {
+        // Nothing has changed in the target since it was last copied to
+        // this same RDRAM: the copy is there already. A readback waits
+        // for the graphics card to finish everything queued, and Conker
+        // takes three per shadow per frame (two blur passes that load the
+        // buffer as their own texture, then the end of the target).
+        static dword doneaddr=~0u;
+        static int   donew,doneh,donebpp;
+        extern int   x_rttread_skipped; // xgl_fbo.c, for the perf: report
+        if(!x_rtt_dirty() && doneaddr==rst.rtt_addr && donew==w && doneh>=h && donebpp==rst.rtt_bpp)
+        {
+            x_rttread_skipped++;
+            return(h);
+        }
+        doneaddr=rst.rtt_addr; donew=w; doneh=h; donebpp=rst.rtt_bpp;
         img=malloc(w*h*4);
         cover=malloc(w*h);
     }
@@ -7120,11 +7364,13 @@ int rdp_cmd(dword *cmd)
         // the VI, every frame followed by one of those waited for the VI and
         // was shown with up to 2900 primitives of the next frame over it
         // (one frame in three, a heavy flicker that came and went).
+        ptrace("setcimg",address(cmd[1]),rst.bufbase[RDP_BUF_C]);
         if(rst.presentpending && address(cmd[1])!=rst.pendingcbuf &&
            address(cmd[1])!=rst.bufbase[RDP_BUF_Z] &&
            (!vi_presents() || vi_hasshown(address(cmd[1])) || cbuf_wasscreen(address(cmd[1]))))
         {
             flushprims();
+            rdp_presentwho=1;
             rdp_present();
         }
         if(rst.rtt_on && (address(cmd[1])&0x1fffffff)!=rst.rtt_addr) rtt_end();
@@ -7768,8 +8014,10 @@ void rdp_frameend(void)
     else if(rst.tris>0)
     {
         dword cbuf=rst.bufbase[RDP_BUF_C];
+        ptrace("frameend",cbuf,0);
         if(!(rst.presentpending && rst.pendingcbuf==cbuf))
         {
+            rdp_presentwho=2;
             rdp_present(); // another buffer's frame was never asked for
             rst.pendingage=0;
         }
@@ -7780,7 +8028,7 @@ void rdp_frameend(void)
         if(rst.pendingcbufbytes<1) rst.pendingcbufbytes=1;
         rst.pendingcbufhig  =rst.lastcbufs[rst.lastcbufi]==cbuf?rst.lastcbufhig[rst.lastcbufi]:0;
         // a separate gfx thread owns the GL context: present right away
-        if(st.gfxthread) rdp_present();
+        if(st.gfxthread) { rdp_presentwho=3; rdp_present(); }
     }
 
     if(st.dumpinfo)
@@ -7816,6 +8064,7 @@ void rdp_swap(void)
 // between display lists on the emulation thread, which owns the GL context.
 void rdp_viorigin(dword origin)
 {    // the origin can skip a few lines into the buffer
+    ptrace("viorigin",origin,0);
     if(rst.presentpending &&
        (origin&0x1fffffff)-(rst.pendingcbuf&0x1fffffff)<0x2000)
     {
@@ -7828,6 +8077,7 @@ void rdp_viorigin(dword origin)
             rst.vishown[rst.vishowni]=origin&0x1fffffff;
         }
         rst.lastvipresent=rst.retraces>0?rst.retraces:1;
+        rdp_presentwho=4;
         rdp_present();
     }
 }
@@ -7963,6 +8213,8 @@ static void rawtri(const dword *w)
         }
         else v->tex[0]=v->tex[1]=0;
     }
+    work_poly(pt,n);
+    gfxwork.rawtris++;
     for(i=1;i+1<n;i++)
     {
         Primitive *p=newpr();
@@ -8128,6 +8380,7 @@ void rdp_showvi(dword origin,int width,int height,int bpp)
     // RDRAM's own picture: not a drawn frame, which rdp_present would take
     // for the last color buffer's (and write back there with fbwrite=1)
     rst.presentpending=0;
+    rdp_presents[6]++;
     prof_begin(PROF_PRESENT);
     swap();
     prof_end(PROF_PRESENT);
@@ -8179,7 +8432,7 @@ void rdp_retrace(void)
 {
     rst.retraces++;
     if(vi_presents()) { rst.pendingage=0; return; }
-    if(rst.presentpending && ++rst.pendingage>=3) rdp_present();
+    if(rst.presentpending && ++rst.pendingage>=3) { rdp_presentwho=5; rdp_present(); }
 }
 
 void rdp_copybackground(dword base,int wid,int hig)

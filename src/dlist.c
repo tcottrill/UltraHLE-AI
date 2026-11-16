@@ -1121,6 +1121,7 @@ void g_tri(int flag,int *vxind)
     int clipmask;
 
     st2.gfx_trisin++;
+    gfxwork.tri_in++;
 
     if(st.dumpgfx)
     {
@@ -1702,6 +1703,7 @@ void c_dmavtx(dword a,int v0,int vn)
     else g_loadvtx(addr,v0,vn);
 
     gst.cnt_vtx+=vn;
+    gfxwork.vtx+=vn;
     if(!gst.newvertices)
     {
         gst.newvertices=1;
@@ -2654,6 +2656,7 @@ static void c_loaducode(void)
         if(!told++) print("dlist: display list switches microcode to %s\n",*text?text:"(no version string)");
     }
     gst.s2dex=s2dex;
+    if(*text) rdp_setnonear(strstr(text,".NoN")!=NULL);
 }
 
 // S2DEX 1.x (F3DEX 1 opcodes), which Yoshi's Story switches to with
@@ -3035,6 +3038,7 @@ static int dlist_detectucode(OSTask_t *task)
     static int   lasts2dex;
     static int   lastcbfd;
     static int   lastinlinedl;
+    static int   lastnonear;
     dword addr=task->m_ucode_data;
     int   size=task->ucode_data_size;
     char  text[64];
@@ -3052,12 +3056,16 @@ static int dlist_detectucode(OSTask_t *task)
     gst.s2dex=lasts2dex;
     gst.cbfd=lastcbfd;
     gst.inlinedl=lastinlinedl;
+    rdp_setnonear(lastnonear);
     gst.cbfdadv=0; // each task starts in the basic lighting mode
     if(addr==lastaddr && size==lastsize && crc==lastcrc) return(lastucode);
 
     ucode=ucode_findtext(addr,size,text);
     lasts2dex=gst.s2dex=(strstr(text,"S2DEX")!=NULL);
     lastcbfd=gst.cbfd=(strstr(text,"F3DEXBG")!=NULL); // Conker's Bad Fur Day
+    // "F3DLX.NoN", "F3DEX.NoN fifo 2.08": no near-plane clipping
+    lastnonear=(strstr(text,".NoN")!=NULL);
+    rdp_setnonear(lastnonear);
     // Cruis'n Exotica's D5 handler, found by its code (the string is stock):
     // sll s3,s3,8; srl s3,s3,5; sub gp,r0,s3. ucode_size is 0 in its tasks.
     lastinlinedl=0;
@@ -3351,6 +3359,7 @@ static int dlist_walk(void)
         dl_histn++;
         dlpnt+=8;
 
+        gfxwork.cmds++;
         if(dl_cmdcnt++>200000) // a runaway walk; Destruction Derby races run 20000+
         {
             error("dlist: display list too large (%i commands)\n",dl_cmdcnt);

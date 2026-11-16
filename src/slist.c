@@ -1581,6 +1581,55 @@ default:
 }
 
 
+// Mupen64Plus alist_polef (ABI1 POLEF): the pole filter of libultra's reverb,
+// a low-pass on a delay section's output (_filterBuffer). The coefficients
+// are the 16 words LOADADPCM put in the codebook, h1 and h2; the state at
+// m_state is the last four output samples. src, dst, cnt in bytes. The
+// command was ignored: Aero Fighters Assault's eight-section reverb has
+// three of these in its feedback paths and rang at 1378 Hz without them, a
+// tone that grew for ten seconds after the title music and never stopped.
+static void polef(int init,int dst,int src,int cnt,int gain,dword m_state)
+{
+    short *h1=sst.mem+2048,*h2=h1+8;
+    short h2before[8],frame[8],l1,l2;
+    int   i,k;
+    long  accu;
+
+    cnt=(cnt+15)&~15;
+    if(src+cnt>4096 || dst+cnt>4096)
+    {
+        loga("\n!polef: memory overflow");
+        return;
+    }
+    src>>=1;
+    dst>>=1;
+    if(init) l1=l2=0;
+    else
+    {
+        l1=(short)mem_read16(m_state+4);
+        l2=(short)mem_read16(m_state+6);
+    }
+    for(i=0;i<8;i++)
+    { // the microcode scales h2 in its table, and so does this
+        h2before[i]=h2[i];
+        h2[i]=(short)(((long)h2[i]*gain)>>14);
+    }
+    for(;cnt>0;cnt-=16,src+=8,dst+=8)
+    {
+        for(i=0;i<8;i++) frame[i]=sst.mem[src+i];
+        for(i=0;i<8;i++)
+        {
+            accu=(long)frame[i]*gain;
+            accu+=(long)h1[i]*l1+(long)h2before[i]*l2;
+            for(k=0;k<i;k++) accu+=(long)h2[k]*frame[i-1-k];
+            sst.mem[dst+i]=clamp16(accu>>14);
+        }
+        l1=sst.mem[dst+6];
+        l2=sst.mem[dst+7];
+    }
+    for(i=0;i<4;i++) mem_write16(m_state+i*2,(word)sst.mem[dst-4+i]);
+}
+
 void slist_mario(OSTask_t *task)
 {
     int cmdnum,c,lastc;
@@ -1755,7 +1804,11 @@ void slist_mario(OSTask_t *task)
             } break;
         case 0x0E: // POLEFILTER
             {
-                // ignored
+                int flags=FIELD(cmd[0],16,8);
+                int gain =FIELD(cmd[0],0,16);
+                if(st.dumpsnd) loga("%04X -> %04X (%03X) gain %04X",
+                    sst.in,sst.out,sst.cnt,gain);
+                if(sst.cnt) polef(flags&1,sst.out,sst.in,sst.cnt,gain,cmd[1]+sst.segment);
             } break;
         case 0x9: // SETVOL
             {
@@ -2085,16 +2138,18 @@ void musyx_v1_task(dword data_ptr,dword data_size);
 void musyx_v2_task(dword data_ptr,dword data_size);
 
 
+static dword detect_lastaddr=0xffffffff; // slist_detectucode's cache (slist_newgame)
+static int   slist_initdone;              // sst.mem cleared (slist_newgame)
+
 static int slist_detectucode(OSTask_t *task)
 {
-    static dword lastaddr=0xffffffff;
     static int   lasttype,lastmusyx;
     dword d=task->m_ucode_data;
     dword v;
     int   type=AUDIO_UNKNOWN;
     const char *name="unknown";
 
-    if(d==lastaddr && cart.musyxhle==lastmusyx) return(lasttype);
+    if(d==detect_lastaddr && cart.musyxhle==lastmusyx) return(lasttype);
 
     if(mem_read32p(d)==1 && mem_read32p(d+0x30)==0xf0000f00)
     {
@@ -2149,7 +2204,7 @@ static int slist_detectucode(OSTask_t *task)
     }
 
     print("slist: audio microcode %s (data %08X, sig %08X)\n",name,d,v);
-    lastaddr=d;
+    detect_lastaddr=d;
     lasttype=type;
     lastmusyx=cart.musyxhle;
     return(type);
@@ -2170,7 +2225,6 @@ int slist_hle(OSTask_t *task)
 void slist_execute(OSTask_t *task)
 {
     int audiotype;
-    static int initdone;
     static int firsttime=1;
     int starttime;
 
@@ -2191,9 +2245,9 @@ void slist_execute(OSTask_t *task)
 
     starttime=timer_us(&st2.timer);
 
-    if(!initdone)
+    if(!slist_initdone)
     {
-        initdone=1;
+        slist_initdone=1;
         memset(sst.mem,0,4096);
     }
 
@@ -2284,6 +2338,18 @@ static struct
     dword addr[2]; // their addresses: read when they start playing
     qword t;       // os_aiclock up to which len[0] has played
 } hai;
+
+// A new game: nothing queued on the AI, no microcode recognised yet. The
+// FIFO kept the last game's buffers and clock: after Yoshi's Story, Wave
+// Race's os_aiclock started below hai.t, nothing drained, the FIFO stayed
+// full and every osAiSetNextBuffer was refused (silent until a restart).
+// The detection cache kept the old game's type and NEAD variant flags.
+void slist_newgame(void)
+{
+    memset(&hai,0,sizeof(hai));
+    detect_lastaddr=0xffffffff;
+    slist_initdone=0;
+}
 
 // AI_LEN and AI_STATUS read back the FIFO (as lle.c's ai_regs), for a game
 // whose own osAiSetNextBuffer runs: __osAiDeviceBusy tests the full bit

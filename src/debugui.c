@@ -1141,6 +1141,11 @@ void debugui(void)
     conkey(0);
     while(!exitflag)
     {
+#ifdef UHLE_WX_FRONTEND
+        extern void ui_wx_dispatch(void);
+        ui_wx_dispatch();
+        if(exitflag) break;
+#endif
         view_redraw();
         if(*breakcmd)
         {

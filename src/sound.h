@@ -5,7 +5,7 @@ extern "C" {
 #endif
 
 int  sound_init(int rate);
-void sound_start(int rate);
+int  sound_start(int rate); // zero on success
 void sound_stop(void);
 
 void sound_debugsavebuffer(char *file);
@@ -13,7 +13,7 @@ void sound_debugsavebuffer(char *file);
 int  sound_buffered(void); // returns bytes
 int  sound_position(int *bufsize); // returns bytes
 int  sound_add(short *data,int bytes);
-void sound_resync(int target);
+int  sound_resync(int target); // zero on success
 
 void sound_addwavfile(char *file,short *data,int cnt,int stereo);
 

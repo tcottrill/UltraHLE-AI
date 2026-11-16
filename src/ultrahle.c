@@ -6,6 +6,7 @@
 #include "ultrahle.h"
 #include "xgl/xgl.h"
 #include "bootlog.h"
+#include "cpujit.h"
 #include <stdio.h>
 #include <signal.h>
 #include <crtdbg.h>
@@ -152,6 +153,29 @@
 
    // Main Application Code Starts Here
 
+   // Keep the GUI default separate from the legacy, mixed-encoding game INI.
+   static char coreprefs[MAXFILE];
+
+   static void loadcorepreference(void)
+   {
+       char value[32];
+       snprintf(coreprefs,sizeof(coreprefs),"%sUltraHLE.settings.ini",init.rootpath);
+       GetPrivateProfileStringA("CPU","Core","interpreter",value,sizeof(value),coreprefs);
+       inifile_setcoredefault(!_stricmp(value,"jit"));
+   }
+
+   static void selectcorepreference(int jit)
+   {
+       // main_command stops the emulation thread before changing/freeing code,
+       // and resumes it with the newly selected backend if it was running.
+       main_command(jit?"core jit":"core interpreter");
+       if(main_commanderrors() || cpu_jit_selected()!=jit) return;
+       inifile_setcoredefault(jit);
+       if(!WritePrivateProfileStringA("CPU","Core",jit?"jit":"interpreter",coreprefs))
+           MessageBoxA(hwndMain,"The CPU core was changed, but its default could not be saved.",
+                       "UltraHLE",MB_OK|MB_ICONWARNING);
+   }
+
    int WINAPI WinMain( HINSTANCE hThisInst,  // Handle to this Program Instance
                        HINSTANCE hPrevInst,  // Previous Instance (Obsolete)
                        LPSTR lpszArgs,       // Passed Arguments
@@ -182,6 +206,7 @@
       // paths, that are used by listview. Also opens console window.
       bootlog("main_startup");
       main_startup();
+      loadcorepreference();
 
       // Define the Primary Windows Class
 
@@ -291,6 +316,21 @@
 
       switch( message )
       {
+         case WM_INITMENUPOPUP:
+            CheckMenuRadioItem(GetMenu(hwnd),IDM_CPU_INTERPRETER,IDM_CPU_JIT,
+                cpu_jit_selected()?IDM_CPU_JIT:IDM_CPU_INTERPRETER,MF_BYCOMMAND);
+            EnableMenuItem(GetMenu(hwnd),IDM_CPU_JIT,MF_BYCOMMAND|
+                (cpu_jit_available()?MF_ENABLED:MF_GRAYED));
+            // CPU Speed: the ids run from the unlimited item to the 300% one
+            CheckMenuRadioItem(GetMenu(hwnd),IDM_OPTIONS_UNTHROTTLE,IDM_SPEED_300,
+                cpu_unthrottle?IDM_OPTIONS_UNTHROTTLE:
+                cpu_overclock>=300?IDM_SPEED_300:cpu_overclock>=200?IDM_SPEED_200:
+                cpu_overclock>=150?IDM_SPEED_150:IDM_SPEED_100,MF_BYCOMMAND);
+            // OS Mode: over ultra.ini's osmode= (and the OS search)
+            CheckMenuRadioItem(GetMenu(hwnd),IDM_OSMODE_INI,IDM_OSMODE_HLE,
+                inifile_forcedosmode()==OSMODE_LLE?IDM_OSMODE_LLE:
+                inifile_forcedosmode()==OSMODE_HLE?IDM_OSMODE_HLE:IDM_OSMODE_INI,MF_BYCOMMAND);
+            break;
          // Do Application Initialisation
 
          case WM_CREATE:
@@ -443,6 +483,30 @@
                         main_command("event all");
 						break;
 
+                    // Test setting: the console's speed limits off (lle.c).
+                    // One flag the emulation thread reads; not saved.
+                    case IDM_OPTIONS_UNTHROTTLE:
+                        cpu_unthrottle=1;
+                        break;
+
+                    // CPU speed as a share of the console's (lle.c
+                    // cpu_overclock): the frame budget and the sleep stay
+                    case IDM_SPEED_100: cpu_unthrottle=0; cpu_overclock=100; break;
+                    case IDM_SPEED_150: cpu_unthrottle=0; cpu_overclock=150; break;
+                    case IDM_SPEED_200: cpu_unthrottle=0; cpu_overclock=200; break;
+                    case IDM_SPEED_300: cpu_unthrottle=0; cpu_overclock=300; break;
+
+                    // OS mode over ultra.ini's osmode=, from the next
+                    // game loaded (the 'osmode' command); not saved
+                    // between sessions: a forced mode breaks many games
+                    case IDM_OSMODE_INI: inifile_forceosmode(-1); break;
+                    case IDM_OSMODE_LLE: inifile_forceosmode(OSMODE_LLE); break;
+                    case IDM_OSMODE_HLE: inifile_forceosmode(OSMODE_HLE); break;
+
+                    case IDM_CPU_INTERPRETER:
+                    case IDM_CPU_JIT:
+                        selectcorepreference(LOWORD(wParam)==IDM_CPU_JIT);
+                        break;
 					// Enable/Disable Sound Emulation
 
 					case IDM_OPTIONS_ENABLESOUND:

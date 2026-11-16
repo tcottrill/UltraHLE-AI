@@ -79,7 +79,7 @@ char *ospatch[MAXOSCALL]={
 "osEepromWrite #0",
 "osJamMesg #15",
 "osEepromRead #0",
-"osSetIntMask #65",
+"osSetIntMask #69",
 "__osDisableInt #1",
 "__osRestoreInt #1",
 "__ososViDevMgrMain #1",

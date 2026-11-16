@@ -141,6 +141,26 @@ BEGIN
     END
     POPUP "&Options"
     BEGIN
+        POPUP "&CPU Core"
+        BEGIN
+            MENUITEM "&Interpreter",               IDM_CPU_INTERPRETER, CHECKED
+            MENUITEM "Windows x64 &Dynarec (Experimental)", IDM_CPU_JIT
+        END
+        POPUP "CPU &Speed"
+        BEGIN
+            MENUITEM "&Console (100%)",            IDM_SPEED_100, CHECKED
+            MENUITEM "Overclock 1&50%",            IDM_SPEED_150
+            MENUITEM "Overclock &200%",            IDM_SPEED_200
+            MENUITEM "Overclock &300%",            IDM_SPEED_300
+            MENUITEM "&Unlimited (test: no console limits)", IDM_OPTIONS_UNTHROTTLE
+        END
+        POPUP "&OS Mode (next game loaded)"
+        BEGIN
+            MENUITEM "Per &game (ULTRA.INI)",      IDM_OSMODE_INI, CHECKED
+            MENUITEM "Force &LLE (the game's own OS)", IDM_OSMODE_LLE
+            MENUITEM "Force &HLE (emulated OS calls)", IDM_OSMODE_HLE
+        END
+        MENUITEM SEPARATOR
         MENUITEM "&Sound Emulation",            IDM_OPTIONS_ENABLESOUND
         , CHECKED
         MENUITEM SEPARATOR

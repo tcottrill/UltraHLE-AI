@@ -10,7 +10,7 @@ extern HWND hwndStatus;
 
 static HANDLE emuthread;
 
-// used by sound.c for the DirectSound init
+// Native main-window handle
 void *main_gethwnd(void)
 {
     return(hwndMain);

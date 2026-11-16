@@ -265,7 +265,7 @@ typedef struct
 typedef struct
 {
     // audio
-    int      audioon;      // playing with directsound
+    int      audioon;      // host audio playback
     int      audioadded;
     int      audiorequest; // please start playing audio (from slist.c)
     int      audiostatus;  // 0=rate ok, 1=too much, -1=too little, -2=gap!

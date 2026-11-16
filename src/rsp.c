@@ -22,6 +22,13 @@ static int   rsp_budget=RSP_START;
 // the task on the RSP is an audio one (rspaudio=1, MusyX): its time goes to
 // the sound share of the GUI's performance display, as the HLE's does
 int          rsp_audiotask;
+// rsptime=1 (LLE OS, HLE graphics): the picture was drawn by dlist.c when
+// the task started (hw.c). The task's own microcode runs here as well, in
+// step with the CPU, so that everything the game can see of the task has
+// the console's timing: SP_STATUS, the yield, the SP interrupt at its
+// BREAK, the DP interrupt at its FULL_SYNC. Its RDP commands are counted
+// (FULL_SYNC) and thrown away.
+int          rsp_discard;
 
 static void rsp_checkinterrupts(void)
 {
@@ -57,7 +64,8 @@ static void rsp_message(const char *text)
 
 static void rsp_dmatoram(unsigned long first,unsigned long end)
 {
-    rdp_ramwritten((dword)first,(dword)end);
+    if(!rsp_discard) rdp_ramwritten((dword)first,(dword)end);
+    if(rsp_audiotask && st.lleos) lle_audio_trace("rsp_dma",(dword)first,(dword)(end-first));
 }
 
 int rsp_init()
@@ -143,6 +151,7 @@ void rsp_run(void)
         prof_begin(PROF_RSP);
         rsp_waiting=rsp_cxd4_run();
         prof_end(PROF_RSP);
+        if(rsp_audiotask && !rsp_waiting && st.lleos) lle_audio_trace("rsp_audio_done",0,0);
         if(rsp_audiotask) st.us_audio+=timer_us(&st2.timer)-t0;
     }
     RSP2[0]&=0xffc; // cxd4 keeps SP_PC as an IMEM address; the CPU reads the PC
@@ -232,20 +241,25 @@ void rsp_dpclist(void)
             dword a=cur+i*4;
             w[i]=xbus?*(dword *)(sp.dmem+(a&0xffc)):*(dword *)(mem.ram+(a&(mem.ramsize-1)));
         }
-        prof_begin(PROF_RDP);
-        if(inifile_softrdp()) softrdp_cmd(w,n);
-        else                  rdp_rawcmd(w,n);
-        prof_end(PROF_RDP);
+        if(!rsp_discard)
+        {
+            prof_begin(PROF_RDP);
+            if(inifile_softrdp()) softrdp_cmd(w,n);
+            else                  rdp_rawcmd(w,n);
+            prof_end(PROF_RDP);
+        }
         if(((w[0]>>24)&0x3f)==0x29)
         { // FULL_SYNC: the frame is done (also reads the pad, counts fps);
           // the pipe goes idle (DPC_STATUS PIPE_BUSY, START_GCLK)
             RDP[3]&=~0x28u;
+            if(rsp_discard) hw_sp_timingsync();
+            gfxwork_emit();
             sync_gfxframedone();
             os_event(OS_EVENT_DP);
         }
         cur+=n*4;
     }
-    if(!inifile_softrdp()) rdp_rawlistend();
+    if(!inifile_softrdp() && !rsp_discard) rdp_rawlistend();
     RDP[2]=cur;
     RDP[3]&=~0x400u; // START_VALID: the new buffer was taken
 }

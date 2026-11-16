@@ -24,6 +24,7 @@
     <ClInclude Include="..\src\cmd.h" />
     <ClInclude Include="..\src\console.h" />
     <ClInclude Include="..\src\cpu.h" />
+    <ClInclude Include="..\src\cpujit.h" />
     <ClInclude Include="..\src\cpua.h" />
     <ClInclude Include="..\src\debugui.h" />
     <ClInclude Include="..\src\disasm.h" />
@@ -240,7 +241,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <IgnoreSpecificDefaultLibraries>LIBC.LIB</IgnoreSpecificDefaultLibraries>
-      <AdditionalDependencies>dsound.lib;winmm.lib;comctl32.lib;opengl32.lib;xinput.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>ole32.lib;winmm.lib;comctl32.lib;opengl32.lib;xinput.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
       <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
       <RandomizedBaseAddress>false</RandomizedBaseAddress>
       <FixedBaseAddress>true</FixedBaseAddress>
@@ -263,7 +264,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <IgnoreSpecificDefaultLibraries>LIBC.LIB</IgnoreSpecificDefaultLibraries>
-      <AdditionalDependencies>dsound.lib;winmm.lib;comctl32.lib;opengl32.lib;xinput.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>ole32.lib;winmm.lib;comctl32.lib;opengl32.lib;xinput.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
       <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
       <RandomizedBaseAddress>false</RandomizedBaseAddress>
       <FixedBaseAddress>true</FixedBaseAddress>
@@ -282,7 +283,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <IgnoreSpecificDefaultLibraries>LIBC.LIB</IgnoreSpecificDefaultLibraries>
-      <AdditionalDependencies>dsound.lib;winmm.lib;comctl32.lib;opengl32.lib;xinput.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>ole32.lib;winmm.lib;comctl32.lib;opengl32.lib;xinput.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -301,8 +302,25 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <IgnoreSpecificDefaultLibraries>LIBC.LIB</IgnoreSpecificDefaultLibraries>
-      <AdditionalDependencies>dsound.lib;winmm.lib;comctl32.lib;opengl32.lib;xinput.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>ole32.lib;winmm.lib;comctl32.lib;opengl32.lib;xinput.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(Platform)'=='x64'">
+    <ClCompile Include="..\src\cpujit.cpp">
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="..\third_party\asmjit\asmjit\core\*.cpp;..\third_party\asmjit\asmjit\axl\*.cpp;..\third_party\asmjit\asmjit\x86\*.cpp" Exclude="..\third_party\asmjit\asmjit\**\*_test.cpp">
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+  </ItemGroup>
+  <ItemDefinitionGroup Condition="'$(Platform)'=='x64'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\third_party\asmjit;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>UHLE_X64_JIT;ASMJIT_STATIC;ASMJIT_NO_AARCH64;ASMJIT_NO_UJIT;ASMJIT_NO_COMPILER;ASMJIT_NO_BUILDER;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
   </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

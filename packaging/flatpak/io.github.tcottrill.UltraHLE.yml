@@ -68,6 +68,13 @@ modules:
       - type: file
         path: ../../CMakeLists.txt
       - type: dir
+        path: ../../cmake
+        dest: cmake
+      - type: archive
+        url: https://github.com/wxWidgets/wxWidgets/releases/download/v3.3.3/wxWidgets-3.3.3.tar.bz2
+        sha256: 81b09d6dd9f1ed9301f8c55a968a488d0491f264dc2bab19a7e407ac67009482
+        dest: wxWidgets
+      - type: dir
         path: ../../assets/fonts
         dest: assets/fonts
       - type: file
@@ -80,13 +87,14 @@ modules:
       # CMAKE_PREFIX_PATH=/app: find_package(GLEW) must see the module above.
       # env -u SOURCE_DATE_EPOCH: flatpak-builder pins it, and GCC would then
       # stamp every build with the same __DATE__ (as in AAE's manifest).
-      - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/app
+      - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/app -DUHLE_WX_SOURCE=$PWD/wxWidgets -DBUILD_TESTING=OFF
       - env -u SOURCE_DATE_EPOCH cmake --build build
     post-install:
       - install -Dm755 Build/linux/ultrahle /app/bin/ultrahle
       - install -Dm755 packaging/ultrahle-launcher.sh /app/bin/ultrahle-launcher.sh
       # binary copy: ultra.ini's Japanese section names are Shift-JIS bytes
       - install -Dm644 ultra.ini /app/share/ultrahle/ultra.ini
+      - install -Dm644 packaging/README.txt /app/share/ultrahle/README.txt
       - install -Dm644 assets/fonts/ui.ttf /app/share/ultrahle/assets/fonts/ui.ttf
       - install -Dm644 assets/fonts/LICENSE.txt /app/share/ultrahle/assets/fonts/LICENSE.txt
       - install -Dm644 packaging/io.github.tcottrill.UltraHLE.desktop

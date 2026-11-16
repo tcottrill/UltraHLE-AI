@@ -1,4 +1,5 @@
 #include "ultra.h"
+#include "cpujit.h"
 #include "version.h"
 #include "bootlog.h"
 #include "ui.h"
@@ -115,7 +116,7 @@ int main_start(void)
 #if !RELEASE
     breakcommand("go");
 #else
-    breakcommand("sgo");
+    breakcommand(cpu_jit_selected()?"go":"sgo");
 #endif
 
     // wait for execution to start (up to 0.5 sec)

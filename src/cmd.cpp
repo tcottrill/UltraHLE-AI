@@ -1,5 +1,6 @@
 // Console commands processor
 #include "ultra.h"
+#include "cpujit.h"
 #include <vector>
 #include <string>
 #include <map>
@@ -166,6 +167,7 @@ static void printhelp(void)
           "rom <file>    - load a new rom file\n"
           "reset         - reset/restart rom\n"
           "sgo           - slow go! (using c emulator)\n"
+          "core jit      - experimental Windows x64 recompiler (core interpreter to disable)\n"
           "go, z         - go! (using compiler)\n"
           "exit, x       - exit\n"
           );
@@ -1339,6 +1341,18 @@ static void cmd_osmode(std::vector<std::string>& args)
 
 // sample 0|1: the sampling profiler (timer.c); LLE prints the functions the
 // host's time went to with every perf: line
+static void cmd_core(std::vector<std::string>& args)
+{
+    const char *p=param(1,args);
+    if(!strcmp(p,"jit"))
+    {
+        if(!cpu_jit_select(1)) print("Windows x64 JIT is unavailable.\n");
+    }
+    else if(!strcmp(p,"interpreter")) cpu_jit_select(0);
+    else if(*p) { print("Usage: core interpreter|jit\n"); return; }
+    print("CPU core: %s\n",cpu_jit_selected()?"experimental Windows x64 JIT":"interpreter");
+}
+
 static void cmd_sample(std::vector<std::string>& args)
 {
     int on = atoi(param(1, args));
@@ -1353,11 +1367,72 @@ static void cmd_countperop(std::vector<std::string>& args)
     print("countperop: %i\n", cart.countperop);
 }
 
+// hostpaced 0|1: ultra.ini's hostpaced= for the loaded rom, for a test run
+static void cmd_hostpaced(std::vector<std::string>& args)
+{
+    cart.hostpaced = atoi(param(1, args));
+    print("hostpaced: %i (%s)\n", cart.hostpaced,
+          cart.hostpaced ? "CPU runs until the host's retrace" : "a frame's instructions, then wait");
+}
+
+// overclock N: percent of the console's CPU speed, 100 to 1000 (lle.c cpu_overclock)
+static void cmd_overclock(std::vector<std::string>& args)
+{
+    if(*param(1, args))
+    {
+        int n = atoi(param(1, args));
+        cpu_overclock = n < 100 ? 100 : n > 1000 ? 1000 : n;
+    }
+    print("CPU speed: %i%% of the console's\n", cpu_overclock);
+}
+
+// unthrottle 0|1: the Options menu's test setting (lle.c cpu_unthrottle)
+static void cmd_unthrottle(std::vector<std::string>& args)
+{
+    if(*param(1, args)) cpu_unthrottle = atoi(param(1, args)) != 0;
+    print("unthrottle: %s\n", cpu_unthrottle ? "on, the console's speed limits are off" : "off");
+}
+
+// countrate N: ultra.ini's countrate= for the loaded rom, for a test run
+static void cmd_countrate(std::vector<std::string>& args)
+{
+    cart.countrate = atoi(param(1, args));
+    print("countrate: %i\n", cart.countrate);
+}
+
 // gfxtime N: HLE gfx tasks report done N ms after they start, as the ini's gfxtime=
 static void cmd_gfxtime(std::vector<std::string>& args)
 {
     cart.gfxtime = atoi(param(1, args));
     print("gfxtime: %i ms\n", cart.gfxtime);
+}
+
+// rdptime 0|1: LLE: the DP interrupt waits for the RDP's fill time (ini rdptime=)
+static void cmd_rdptime(std::vector<std::string>& args)
+{
+    if(*param(1, args)) cart.rdptime = atoi(param(1, args));
+    print("rdptime: %i\n", cart.rdptime);
+}
+
+// rdpscale N: percent applied to the RDP time model's cycle counts (rdp.c)
+static void cmd_rdpscale(std::vector<std::string>& args)
+{
+    if(*param(1, args))
+    {
+        int n = atoi(param(1, args));
+        gfx_rdpscale = n < 1 ? 1 : n > 2000 ? 2000 : n;
+        cart.rdpscale = gfx_rdpscale; // over the game's ini value too
+    }
+    print("rdpscale: %i%% (a fudge factor, not hardware), last task %.0f RDP cycles (%.2f ms)\n",
+          cart.rdpscale > 0 ? cart.rdpscale : gfx_rdpscale,
+          gfx_rdpcycles, gfx_rdpcycles / 62500.0);
+}
+
+// rsptime 0|1: LLE, HLE graphics: the microcode runs too, for its timing (ini rsptime=)
+static void cmd_rsptime(std::vector<std::string>& args)
+{
+    if(*param(1, args)) cart.rsptime = atoi(param(1, args));
+    print("rsptime: %i (from the next graphics task)\n", cart.rsptime);
 }
 
 // rspgfx 0|1: LLE gfx tasks on the RSP interpreter (raw RDP), as the ini's rspgfx=
@@ -1529,8 +1604,16 @@ void cmd_init()
     cmds["legacypatches"] = cmd_legacypatches;
     cmds["osmode"] = cmd_osmode;
     cmds["sample"] = cmd_sample;
+    cmds["core"] = cmd_core;
     cmds["countperop"] = cmd_countperop;
+    cmds["countrate"] = cmd_countrate;
+    cmds["unthrottle"] = cmd_unthrottle;
+    cmds["overclock"] = cmd_overclock;
+    cmds["hostpaced"] = cmd_hostpaced;
     cmds["rspgfx"] = cmd_rspgfx;
+    cmds["rsptime"] = cmd_rsptime;
+    cmds["rdptime"] = cmd_rdptime;
+    cmds["rdpscale"] = cmd_rdpscale;
     cmds["rspaudio"] = cmd_rspaudio;
     cmds["gfxtime"] = cmd_gfxtime;
     cmds["clearosinfo"] = cmd_clearosinfo;

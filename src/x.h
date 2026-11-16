@@ -382,11 +382,13 @@ EXPORT void    x_closetexturedata(int handle);
 // projection setup
 EXPORT void    x_viewport(float x0,float y0,float x1,float y1);
 EXPORT void    x_viewflip(int fx,int fy); // mirror x/y inside the viewport (negative scale)
+EXPORT void    x_depthclamp(int on); // no near-plane clipping: depth clamps to 0 (.NoN microcodes)
 EXPORT void    x_scissor(int on,float x0,float y0,float x1,float y1); // RDP scissor, x1/y1 exclusive
 // render to texture: draw into a w x h offscreen target (rgba: its starting
 // picture, top row first, or NULL), read rows back as RGBA8, return
 EXPORT int     x_rtt_begin(int w,int h,const unsigned char *rgba);
 EXPORT void    x_rtt_read(int h,unsigned char *rgba,unsigned char *cover);
+EXPORT int     x_rtt_dirty(void); // drawn in, cleared or loaded since the last x_rtt_read
 // the same for rows y0..y0+h-1, and new pictures for such rows; resume: go
 // on with the target as x_rtt_end left it (0 = not w x h any more)
 EXPORT int     x_rtt_resume(int w,int h);

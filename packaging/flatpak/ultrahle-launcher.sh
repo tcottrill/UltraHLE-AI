@@ -26,31 +26,7 @@ fi
 
 mkdir -p "$USER_DIR/roms"
 # rewritten each start, so it describes the installed version
-cat > "$USER_DIR/README.txt" <<'EOF'
-UltraHLE
-========
-Put N64 ROMs (.z64, .v64, .n64 or .zip) in roms/. Starting UltraHLE
-without a ROM shows them in a list; add it to Steam as a non-Steam game
-(command: flatpak run io.github.tcottrill.UltraHLE) to choose games with
-the controller in game mode. A ROM can also be given directly:
-
-    flatpak run io.github.tcottrill.UltraHLE ~/UltraHLE/roms/<game>.z64
-
-In the list: up/down (d-pad or stick) choose, LB/RB a page at a time,
-A or Start plays, B goes back to the game you left, Y looks for new ROMs,
-Back+Start quits. Keyboard: arrows, Page Up/Down, Enter, Backspace,
-F5, Esc.
-
-In a game (Back is the View button on the Steam Deck):
-Back+Start back to the list (quit when the ROM was given directly),
-Back+RB quicksave, Back+LB quickload, Back+Y screenshot, Back+X fullscreen.
-Keys: Esc back to the list, F7 pause, F6 quicksave, F9 quickload,
-F10 screenshot, F11 or Alt+Enter fullscreen.
-
-Saves, save states, screenshots and the logs are in
-~/.var/app/io.github.tcottrill.UltraHLE/data/ultrahle/
-(ultra.log here is a link to the newest log).
-EOF
+cp "$APP_DATA/README.txt" "$USER_DIR/README.txt"
 ln -sfn "$DATA_DIR/ultra.log" "$USER_DIR/ultra.log" 2>/dev/null || true
 
 export ULTRAHLE_HOME="$DATA_DIR"

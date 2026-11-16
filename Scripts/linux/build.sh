@@ -14,9 +14,10 @@ BUILD="$HOME/ultrahle-build-$TYPE"
 
 # libpulse-dev unpacked without root (apt-get download + dpkg -x) when it
 # is not installed: ~/pulsedev/root/usr
-PREFIX=""
-[ -d "$HOME/pulsedev/root/usr" ] && PREFIX="-DCMAKE_PREFIX_PATH=$HOME/pulsedev/root/usr"
+OPTIONS=()
+[ -d "$HOME/pulsedev/root/usr" ] && OPTIONS+=("-DCMAKE_PREFIX_PATH=$HOME/pulsedev/root/usr")
+[ -n "${UHLE_WX_SOURCE:-}" ] && OPTIONS+=("-DUHLE_WX_SOURCE=$UHLE_WX_SOURCE")
 
-cmake -S "$REPO" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE="$TYPE" $PREFIX
+cmake -S "$REPO" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE="$TYPE" "${OPTIONS[@]}"
 cmake --build "$BUILD" 2>&1 | tee "$BUILD/build.log"
 echo "built $REPO/Build/linux/ultrahle"

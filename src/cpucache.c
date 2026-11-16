@@ -16,6 +16,7 @@
 */
 
 #include "ultra.h"
+#include "cpujit.h"
 
 typedef struct
 {
@@ -32,6 +33,8 @@ typedef struct
 
 static DLine dcache[512];
 static ILine icache[512];
+static qword igen[512];
+static qword iepoch;
 
 // memoized TLB page lookups (lle_tlbgen invalidates them): one for
 // instruction fetches, and a table by page number for data. With a single
@@ -216,6 +219,7 @@ static void iline_fill(ILine *l,dword pa)
     l->tag=(pa&~0xfffu)|1;
     base=iline_addr(l);
     for(i=0;i<8;i++) l->w[i]=ram_read(base+i*4);
+    igen[l-icache]=++iepoch;
 }
 
 // The line of the last fetch: fetches that follow in it skip the lookup. A
@@ -235,6 +239,11 @@ int cache_fetchk0(dword a,dword *op)
     ILine *l=iline(a);
     dword  pa=a&0x1fffffff;
     if(l->tag!=((pa&~0xfffu)|1) || pa>=(dword)mem.ramsize) return(0);
+    fetch_line=l;
+    fetch_words=l->w;
+    fetch_base=a&~31u;
+    fetch_gen=lle_tlbgen;
+    fetch_status=st.mmu[12].d;
     *op=l->w[(a>>2)&7];
     return(1);
 }
@@ -255,6 +264,40 @@ dword cache_fetch(dword a)
     return(l->w[(pa>>2)&7]);
 }
 
+int cache_jit_view(dword pc,const dword **words,qword *generation)
+{
+    ILine *l;
+    dword seg=pc&0xE0000000u;
+    /* Calling this must never fetch a future line or an MMIO word, and never
+       raise a fetch exception: those cases return 0 and the interpreter's
+       fetch runs. Kernel mode has no segment faults or RE byte swapping. */
+    if(!st.lleos || cpu_pc64 || (pc&3) ||
+       (!(st.mmu[12].d&6) && (st.mmu[12].d&0x18))) return 0;
+    if(seg==0x80000000u)
+    {
+        if((pc&0x1fffffe0u)+32>(dword)mem.ramsize) return 0;
+    }
+    else if(seg==0xA0000000u) return 0; /* uncached */
+    /* TLB-mapped (KUSEG, KSSEG, KSEG3; Factor 5's and Rare's games run
+       there): the page test c_execsingle makes. A page that would miss is
+       left to it, as is a mapping the cache model doesn't hold (uncached,
+       outside RDRAM), which cache_fetch reads without publishing a line. */
+    else if(LLE_MISSPAGE(pc,0)) return 0;
+    cache_fetch(pc);
+    if(fetch_base!=(pc&~31u) || fetch_gen!=lle_tlbgen) return 0;
+    l=fetch_line;
+    *words=l->w;
+    *generation=igen[l-icache];
+    return 1;
+}
+
+/* The generation counter of pc's I-cache line: a block chained to another
+   compares it in generated code (cpujit.cpp emit_link). */
+const qword *cache_jit_genptr(dword pc)
+{
+    return(&igen[(pc>>5)&0x1ff]);
+}
+
 /****************************************************************************
 ** CACHE (ares CPU::CACHE); a is the checked, mapped address. TagLo is
 ** COP0 register 28: PTagLo (bits 27..8) = physical address 31..12,
@@ -272,6 +315,8 @@ void cache_op(int op,dword a)
 {
     dword pa;
     fetch_base=1;
+    /* Conservatively version every I-cache operation, including tag reads. */
+    if(!(op&3)) igen[(a>>5)&511]=++iepoch;
     if(!cache_classify(a,&pa,DATAMEMO(a)))
     { // uncached addresses still select a line and give a tag
         if((a&0xE0000000)==0xA0000000 || (a&0xE0000000)==0x80000000) pa=a&0x1fffffff;
@@ -425,8 +470,24 @@ void cache_swapdirty(dword lo,dword hi)
 
 void cache_reset(void)
 {
+    int i;
     memset(dcache,0,sizeof(dcache));
     memset(icache,0,sizeof(icache));
     memo_clear();
     fetch_base=1;
+    for(i=0;i<512;i++) igen[i]=++iepoch;
+    cpu_jit_clear();
 }
+
+#ifdef CPU_JIT_TEST
+qword cache_test_fingerprint(void)
+{
+    qword hash=14695981039346656037ull;
+    size_t i;
+    const byte *p=(const byte *)dcache;
+    for(i=0;i<sizeof(dcache);i++) hash=(hash^p[i])*1099511628211ull;
+    p=(const byte *)icache;
+    for(i=0;i<sizeof(icache);i++) hash=(hash^p[i])*1099511628211ull;
+    return hash;
+}
+#endif

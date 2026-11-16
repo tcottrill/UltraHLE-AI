@@ -211,10 +211,83 @@ int  os_findthread(void)
     return(t);
 }
 
+// osSetIntMask. The mask is the thread's (it is in the status register a
+// thread switch saves): RESERVED[0], 0 for a thread that never set one.
+// A thread that masked every interrupt (OS_IM_NONE) can't be preempted: the
+// retrace, SP and AI messages wait, and with them the thread they wake.
+// libaudio's event queues and the audio DMA buffer lists are edited under
+// that mask by the game thread and walked by the audio thread. The mask was
+// ignored, and Aero Fighters Assault's audio thread, started by a retrace in
+// the middle of such an edit, ran round a list for ever (in alUnlink) above
+// the game thread: picture, sound and counters froze, 10 to 40 seconds in,
+// in two runs of three.
+#define OS_IM_ALL     0x003FFF01
+#define OS_IM_CPU     0x0000FF00 // the CPU's interrupt lines
+#define INTSOFF_SLICE 64         // cputime until the next look
+#define INTSOFF_MAX   256        // looks in a row: not a critical section then
+
+static int intsoffcnt;
+
+dword osGetIntMask(void)
+{
+    dword mask=thread[st.thread].RESERVED[0];
+    return(mask?mask:OS_IM_ALL);
+}
+
+dword osSetIntMask(dword mask)
+{
+    dword old=osGetIntMask();
+    thread[st.thread].RESERVED[0]=mask?mask:OS_IM_ALL;
+    return(old);
+}
+
 // always called from sim_step
+// What a wait loop could change in the HLE OS: each queue's messages in
+// order (not where the ring pointer stands: a receive and a send back on a
+// one-message queue move it and leave the same queue) and each thread's
+// run state. cpu.c's spin_try compares it before and after one pass, so a
+// loop that takes and gives back a lock still counts as waiting (Clay
+// Fighter 63 1/3 waits for a free display slot that way, 800K passes a
+// second).
+qword os_spinhash(void)
+{
+    qword h=1469598103934665603ull;
+    int   i,k,pos;
+#define SPINH(x) (h=(h^(qword)(dword)(x))*1099511628211ull)
+    SPINH(st.thread); SPINH(queuenum); SPINH(threadnum);
+    for(i=1;i<queuenum && i<MAXQUEUE;i++)
+    {
+        OSQueue *q=queue+i;
+        SPINH(q->memaddr); SPINH(q->num);
+        if(q->size<=0) continue;
+        pos=q->pos-q->num;
+        while(pos<0) pos+=q->size;
+        for(k=0;k<q->num && k<MAXQUEUESIZE;k++) SPINH(q->data[(pos+k)%q->size]);
+    }
+    for(i=0;i<MAXTHREAD;i++)
+    {
+        OSThread *t=thread+i;
+        if(!t->active) continue;
+        SPINH(i); SPINH(t->ready); SPINH(t->sendblock); SPINH(t->recvblock);
+        SPINH(t->priority); SPINH(t->realpriority); SPINH(t->flags);
+    }
+#undef SPINH
+    return(h);
+}
+
 void os_switchcheck(void)
 {
     int t;
+
+    // interrupts masked: the running thread goes on
+    if(thread[st.thread].ready && thread[st.thread].RESERVED[0] &&
+       !(thread[st.thread].RESERVED[0]&OS_IM_CPU) && intsoffcnt<INTSOFF_MAX)
+    {
+        intsoffcnt++;
+        st.nextswitch=st.cputime+INTSOFF_SLICE;
+        return;
+    }
+    intsoffcnt=0;
 
     // assign timeslice
     st.nextswitch=st.cputime+THREADSLICE;

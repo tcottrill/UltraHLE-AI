@@ -158,6 +158,7 @@ int x_rtt_begin(int w,int h,const unsigned char *rgba)
     if(!xg.open || w<=0 || h<=0) return 0;
     x_flush();
     if(!rtt_create(w,h)) { xgl_fbo_bind(); return 0; }
+    xgl_rttdirty=1;
     if(!xg.rtton)
     {
         xg.mainxs=xg.xs;
@@ -187,6 +188,27 @@ int x_rtt_begin(int w,int h,const unsigned char *rgba)
     return 1;
 }
 
+// Readbacks stall until the graphics card has drawn everything queued, so
+// the perf: report counts them (timer.c): calls, pixels and host time.
+int    x_rttread_calls,x_rttread_pixels,x_rttread_skipped;
+// Set by everything that changes the target's picture: a new target or
+// its first image (x_rtt_begin), draws (x_flush), clears (x_clear) and
+// rows loaded from RDRAM (x_rtt_writerows). x_rtt_read clears it.
+int    xgl_rttdirty=1;
+int    x_rtt_dirty(void) { return xgl_rttdirty; }
+double x_rttread_ms;
+static double rttread_now(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER f,c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return((double)c.QuadPart*1000.0/(double)f.QuadPart);
+#else
+    return(0.0);
+#endif
+}
+
 // read rows 0..h-1 of the target (top row first) as RGBA8, and if cover
 // isn't NULL each pixel's cover value (w*h bytes)
 void x_rtt_read(int h,unsigned char *rgba,unsigned char *cover)
@@ -195,9 +217,10 @@ void x_rtt_read(int h,unsigned char *rgba,unsigned char *cover)
     unsigned char *tmp;
     if(!xg.rtton || h<=0) return;
     if(h>xg.rtth) h=xg.rtth;
+    { double t0=rttread_now();
     x_flush();
     tmp=malloc(w*h*4);
-    if(!tmp) return;
+    if(!tmp) { xgl_fbo_bind(); return; }
     glBindFramebuffer(GL_READ_FRAMEBUFFER,xg.rttfbo);
     glPixelStorei(GL_PACK_ALIGNMENT,1);
     glReadPixels(0,xg.rtth-h,w,h,GL_RGBA,GL_UNSIGNED_BYTE,tmp);
@@ -208,6 +231,8 @@ void x_rtt_read(int h,unsigned char *rgba,unsigned char *cover)
         for(y=0;y<h;y++) memcpy(cover+y*w,tmp+(h-1-y)*w,w);
     }
     free(tmp);
+    xgl_rttdirty=0;
+    x_rttread_calls++; x_rttread_pixels+=w*h; x_rttread_ms+=rttread_now()-t0; }
     xgl_fbo_bind();
 }
 
@@ -235,9 +260,10 @@ void x_rtt_readrows(int y0,int h,unsigned char *rgba,unsigned char *cover)
     int y,w=xg.rttw;
     unsigned char *tmp;
     if(!xg.rtton || h<=0 || y0<0 || y0+h>xg.rtth) return;
+    { double t0=rttread_now();
     x_flush();
     tmp=malloc(w*h*4);
-    if(!tmp) return;
+    if(!tmp) { xgl_fbo_bind(); return; }
     glBindFramebuffer(GL_READ_FRAMEBUFFER,xg.rttfbo);
     glPixelStorei(GL_PACK_ALIGNMENT,1);
     glReadPixels(0,xg.rtth-y0-h,w,h,GL_RGBA,GL_UNSIGNED_BYTE,tmp);
@@ -248,6 +274,7 @@ void x_rtt_readrows(int y0,int h,unsigned char *rgba,unsigned char *cover)
         for(y=0;y<h;y++) memcpy(cover+y*w,tmp+(h-1-y)*w,w);
     }
     free(tmp);
+    x_rttread_calls++; x_rttread_pixels+=w*h; x_rttread_ms+=rttread_now()-t0; }
     xgl_fbo_bind();
 }
 
@@ -258,6 +285,7 @@ void x_rtt_writerows(int y0,int h,const unsigned char *rgba)
     int y,w=xg.rttw;
     if(!xg.rtton || h<=0 || y0<0 || y0+h>xg.rtth) return;
     x_flush();
+    xgl_rttdirty=1;
     glPixelStorei(GL_UNPACK_ALIGNMENT,1);
     glBindTexture(GL_TEXTURE_2D,xg.rttcolor);
     for(y=0;y<h;y++)

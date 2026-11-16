@@ -49,14 +49,17 @@ typedef struct
     // shader
     GLuint prog;
     GLint  u_tex1,u_tex2,u_rgbmode,u_alphamode,u_texmode,u_env,u_alpharef;
-    GLint  u_fogmode,u_fogmin,u_fogmax,u_fogcolor,u_deptha,u_depthb;
+    GLint  u_fogmode,u_fogmin,u_fogmax,u_fogcolor,u_deptha,u_depthb,u_rim;
     GLint  u_flip;          // x/y mirror inside the viewport (x_viewflip)
     int    flipx,flipy;
+    int    depthclamp;      // GL_DEPTH_CLAMP on (x_depthclamp)
 
     // geometry
     GLuint        vao,vbo;
     xgl_vertex    batch[XGL_BATCHVX];
     int           batchn;
+    xgl_vertex    rim[XGL_BATCHVX]; // grown copies of batch triangles, drawn after it (x_growtris)
+    int           rimn;
     xgl_assembler as;
     float         grow;     // x_growtris: target pixels, 0 = off
 
@@ -91,6 +94,7 @@ typedef struct
 
 extern xgl_state xg;
 extern xt_stats  xgl_stats;
+extern int       xgl_rttdirty; // the render target changed since x_rtt_read last copied it out
 
 // xgl_window.c (safe to call from the emulator thread)
 void   xgl_showwindow(int width,int height,int show);

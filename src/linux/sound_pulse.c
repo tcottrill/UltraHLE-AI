@@ -1,4 +1,4 @@
-// sound.h on Linux: the DirectSound model sound.c uses on Windows - a looping
+// sound.h on Linux: the original looping-buffer model - a looping
 // 256KB buffer the game's audio is written into at wpos while a play cursor
 // moves through it in real time - kept as a ring here. A thread writes the
 // ring to a PulseAudio stream (PipeWire on SteamOS) a period at a time; the
@@ -52,13 +52,14 @@ int sound_init(int rate)
     return(0);
 }
 
-void sound_start(int rate)
+int sound_start(int rate)
 {
     pa_sample_spec ss;
     pa_buffer_attr ba;
     int frames,err=0;
 
-    if(!initdone || pulse) return;
+    if(pulse) return 0;
+    if(!initdone) return -1;
     bufrate=rate;
 
     // a period of about a 1/60 s, rounded down to a power of 2 so periods
@@ -82,7 +83,7 @@ void sound_start(int rate)
     if(!pulse)
     {
         print("sound: no PulseAudio server (%s), sound off\n",pa_strerror(err));
-        return;
+        return -1;
     }
 
     memset(ring,0,sizeof(ring));
@@ -94,9 +95,10 @@ void sound_start(int rate)
         running=0;
         pa_simple_free(pulse);
         pulse=NULL;
-        return;
+        return -1;
     }
     bootlog("sound: PulseAudio stream %i Hz, period %i bytes",rate,period);
+    return 0;
 }
 
 void sound_stop(void)
@@ -143,16 +145,17 @@ int sound_add(short *data0,int bytes)
 }
 
 // wpos to target bytes past the play cursor, the gap silent
-void sound_resync(int target)
+int sound_resync(int target)
 {
     int p,n;
-    if(!pulse) return;
+    if(!pulse) return -1;
     p=playpos;
     wpos=(p+target)&(BUFSIZE-1);
     n=BUFSIZE-p;
     if(n>target) n=target;
     memset(ring+p,0,n);
     if(target>n) memset(ring,0,target-n);
+    return 0;
 }
 
 /****************************************************************************

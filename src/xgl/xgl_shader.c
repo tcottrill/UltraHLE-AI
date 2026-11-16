@@ -12,6 +12,7 @@ static const char *vs_src=
 "layout(location=5) in vec4 a_clamp1;\n"         // texture 1 sampled inside xy..zw
 "uniform float u_deptha;\n"
 "uniform float u_depthb;\n"
+"uniform float u_rim;\n"                         // grown copies: this part of the way to the far plane
 "uniform vec2  u_flip;\n"                        // -1: the viewport's scale is negative
 "noperspective out vec4 v_col;\n"                // Glide iterates color in screen space
 "out vec2  v_tex1;\n"
@@ -25,6 +26,7 @@ static const char *vs_src=
 // RDP interpolates it (z/w is what GL interpolates linearly), separate
 // from the perspective w that corrects the texture coordinates
 "    float z=(a_zs>-1.0e29)?(2.0*a_zs-1.0)*w:u_deptha*w+u_depthb;\n"
+"    z+=u_rim*(w-z);\n"
 "    gl_Position=vec4(a_pos.x*u_flip.x,a_pos.y*u_flip.y,z,w);\n"
 "    v_col=clamp(a_col,0.0,1.0);\n"
 "    v_tex1=a_tex1;\n"
@@ -286,6 +288,7 @@ int xgl_shader_create(void)
     xg.u_fogcolor =glGetUniformLocation(xg.prog,"u_fogcolor");
     xg.u_deptha   =glGetUniformLocation(xg.prog,"u_deptha");
     xg.u_depthb   =glGetUniformLocation(xg.prog,"u_depthb");
+    xg.u_rim      =glGetUniformLocation(xg.prog,"u_rim");
     xg.u_flip     =glGetUniformLocation(xg.prog,"u_flip");
     glUseProgram(xg.prog);
     glUniform2f(xg.u_flip,1.0f,1.0f); // not mirrored until x_viewflip

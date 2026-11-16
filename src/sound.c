@@ -1,251 +1,196 @@
+/*
+ * Windows PCM output, adapted from Tim Cottrill's Tempest mixer.c streaming
+ * path and AAE xaudio2_backend.cpp (2022-2026).
+ * One source voice: the emulator already mixes stereo signed 16-bit PCM.
+ * All control calls run on the emulator thread; XAudio2 owns queued slots
+ * until they finish. No callback accesses emulator state.
+ */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <windowsx.h>
-#include <mmsystem.h>
-#include <dsound.h>
+#include <xaudio2.h>
 #include <stdio.h>
-#include "ultra.h"
+#include <string.h>
+#include "sound.h"
 
-extern void debugprint(char *str,...);
+#pragma comment(lib, "ole32.lib")
+extern void print(char *format, ...);
 
-static LPDIRECTSOUND       ds;
-static LPDIRECTSOUNDBUFFER sbuf;
-static int                 bufrate=32000;
-static int                 bufsize=256*1024;  // bytes
-static int                 wpos;
-static int                 initdone;
+#define BUFSIZE (256 * 1024)
+#define SLOT_BYTES 65536
+#define SLOT_COUNT XAUDIO2_MAX_QUEUED_BUFFERS
 
-typedef struct
+static IXAudio2 *engine;
+static IXAudio2MasteringVoice *master;
+static IXAudio2SourceVoice *voice;
+static int com_owned;
+static int bufrate = 32000;
+static BYTE slots[SLOT_COUNT][SLOT_BYTES];
+static unsigned next_slot;
+static UINT64 submitted;       /* bytes submitted to this voice */
+static UINT64 position_base;   /* preserves the cursor across resync */
+static BYTE history[BUFSIZE];  /* diagnostic snapshot, never used by XAudio2 */
+static unsigned history_pos;
+
+static int xa_failed(HRESULT hr, const char *operation)
 {
-    BYTE        RIFF[4];          // "RIFF"
-    DWORD       dwSize;           // Size of data to follow
-    BYTE        WAVE[4];          // "WAVE"
-    BYTE        fmt_[4];          // "fmt "
-    DWORD       dw16;             // 16
-    WORD        wOne_0;           // 1
-    WORD        wChnls;           // Number of Channels
-    DWORD       dwSRate;          // Sample Rate
-    DWORD       BytesPerSec;      // Sample Rate
-    WORD        wBlkAlign;        // 1
-    WORD        BitsPerSample;    // Sample size
-    BYTE        DATA[4];          // "DATA"
-    DWORD       dwDSize;          // Number of Samples
-} Waveheader;
-
-static void dserror(HRESULT hErr,char *text)
-{
-    char *err;
-
-	switch (hErr)
-	{
-        case DSERR_ALLOCATED :          err="DSERR_ALLOCATED";          break;
-        case DSERR_CONTROLUNAVAIL :     err="DSERR_CONTROLUNAVAIL";     break;
-        case DSERR_INVALIDPARAM :       err="DSERR_INVALIDPARAM";       break;
-        case DSERR_INVALIDCALL :        err="DSERR_INVALIDCALL";        break;
-        case DSERR_GENERIC :            err="DSERR_GENERIC";            break;
-        case DSERR_PRIOLEVELNEEDED :    err="DSERR_PRIOLEVELNEEDED";    break;
-        case DSERR_OUTOFMEMORY :        err="DSERR_OUTOFMEMORY";        break;
-        case DSERR_BADFORMAT :          err="DSERR_BADFORMAT";          break;
-        case DSERR_UNSUPPORTED :        err="DSERR_UNSUPPORTED";        break;
-        case DSERR_NODRIVER :           err="DSERR_NODRIVER";           break;
-        case DSERR_ALREADYINITIALIZED : err="DSERR_ALREADYINITIALIZED"; break;
-        case DSERR_NOAGGREGATION :      err="DSERR_NOAGGREGATION";      break;
-        case DSERR_BUFFERLOST :         err="DSERR_BUFFERLOST";         break;
-        case DSERR_OTHERAPPHASPRIO :    err="DSERR_OTHERAPPHASPRIO";    break;
-        case DSERR_UNINITIALIZED :      err="DSERR_UNINITIALIZED";      break;
-        default :                       err="Unknown Error";            break;
-	}
-
-    print("DirectSound Error %08X at %s: %s\n", hErr,text,err);
-	//PostQuitMessage(0);
-}
-
-int sound_init(int rate)
-{
-    HRESULT e;
-    HWND    hwnd;
-
-    if(initdone) return(0);
-
-    hwnd=main_gethwnd();
-
-    e=DirectSoundCreate(NULL,&ds,NULL);
-    if(e!=DS_OK) return(-1);
-
-    e=IDirectSound_SetCooperativeLevel(ds,hwnd,DSSCL_NORMAL);
-    if(e!=DS_OK) return(-1);
-
-    if(!ds) return(0);
-
-    initdone=1;
-
-    return(0);
-}
-
-void sound_start(int rate)
-{
-    HRESULT e;
-    PCMWAVEFORMAT form;
-    DSBUFFERDESC  desc;
-
-    if(!initdone) return;
-
-    bufrate=rate;
-
-    // Set up wave format structure.
-    memset(&form, 0, sizeof(PCMWAVEFORMAT));
-    form.wf.wFormatTag         = WAVE_FORMAT_PCM;
-    form.wf.nChannels          = 2;
-    form.wf.nBlockAlign        = 4;
-    form.wf.nSamplesPerSec     = bufrate;
-    form.wf.nAvgBytesPerSec    = bufrate*4;
-    form.wBitsPerSample        = 16;
-
-	// Set up DSBUFFERDESC structure.
-    memset(&desc, 0, sizeof(DSBUFFERDESC));
-    desc.dwSize              = sizeof(DSBUFFERDESC);
-//    desc.dwFlags             = DSBCAPS_STICKYFOCUS|DSBCAPS_CTRLFREQUENCY; // makes sound play even if window not active
-    // GLOBALFOCUS: keep playing whichever window is in front. The render
-    // window is a separate top-level window; with STICKYFOCUS the buffer
-    // went silent as soon as it, rather than the main window, had focus.
-    desc.dwFlags             = DSBCAPS_GLOBALFOCUS;
-    desc.dwBufferBytes       = bufsize;
-    desc.lpwfxFormat         = (LPWAVEFORMATEX)&form;
-
-
-    if((e=IDirectSound_CreateSoundBuffer(ds, &desc, &sbuf, NULL))!=DS_OK)
-    {
-        dserror(e,"createsoundbuffer");
-        sbuf=NULL;
-        return;
-    }
-
-    if((e=IDirectSoundBuffer_Play(sbuf,0,0,DSBPLAY_LOOPING))!=DS_OK)
-    {
-        dserror(e,"startsound");
-    }
-
-    wpos=bufsize/2;
+    if (SUCCEEDED(hr)) return 0;
+    print("sound: XAudio2 %s failed: %08lX\n", operation, (unsigned long)hr);
+    return 1;
 }
 
 void sound_stop(void)
 {
-    HRESULT e;
-    if(!initdone) return;
-    if((e=IDirectSoundBuffer_Stop(sbuf))!=DS_OK)
-    {
-        dserror(e,"stopsound");
-    }
-    IDirectSoundBuffer_Release(sbuf);
-    sbuf=NULL;
+    /* DestroyVoice waits until XAudio2 is finished reading the slots. */
+    if (voice) { IXAudio2SourceVoice_DestroyVoice(voice); voice = NULL; }
+    if (master) { IXAudio2MasteringVoice_DestroyVoice(master); master = NULL; }
+    if (engine) { IXAudio2_Release(engine); engine = NULL; }
+    if (com_owned) { CoUninitialize(); com_owned = 0; }
+    next_slot = 0;
+    submitted = position_base = 0;
 }
 
-// space in buffer (samples)
-
-static int playpos;
-static int safepos;
-
-int  sound_buffered(void)
+int sound_init(int rate)
 {
-    int playpos,safepos,a;
-    if(!initdone || !sbuf) return(0);
-
-    IDirectSoundBuffer_GetCurrentPosition(sbuf,&playpos,&safepos);
-
-    // advance wpos above safepos
-    a=wpos-safepos;
-    if(a<-bufsize/2) a+=bufsize;
-    if(a> bufsize/2) a=bufsize-a;
-
-	return(a);
+    HRESULT hr;
+    (void)rate;
+    if (engine) return 0;
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) com_owned = 1;
+    else if (hr != RPC_E_CHANGED_MODE) {
+        xa_failed(hr, "COM initialization");
+        return -1;
+    }
+    if (xa_failed(XAudio2Create(&engine, 0, XAUDIO2_DEFAULT_PROCESSOR), "create"))
+        goto fail;
+    if (xa_failed(IXAudio2_CreateMasteringVoice(engine, &master, 2,
+            XAUDIO2_DEFAULT_SAMPLERATE, 0, NULL, NULL, AudioCategory_GameEffects),
+            "mastering voice"))
+        goto fail;
+    return 0;
+fail:
+    sound_stop();
+    return -1;
 }
 
-int  sound_position(int *bufsizeptr)
+static int create_source(void)
 {
-    int playpos,safepos;
-    if(!initdone || !sbuf) return(0);
-
-    IDirectSoundBuffer_GetCurrentPosition(sbuf,&playpos,&safepos);
-
-    if(bufsizeptr) *bufsizeptr=bufsize;
-    return(playpos);
+    WAVEFORMATEX format;
+    memset(&format, 0, sizeof(format));
+    format.wFormatTag = WAVE_FORMAT_PCM;
+    format.nChannels = 2;
+    format.nSamplesPerSec = bufrate;
+    format.wBitsPerSample = 16;
+    format.nBlockAlign = 4;
+    format.nAvgBytesPerSec = bufrate * 4;
+    return xa_failed(IXAudio2_CreateSourceVoice(engine, &voice, &format,
+        XAUDIO2_VOICE_NOPITCH, 1.0f, NULL, NULL, NULL), "source voice") ? -1 : 0;
 }
 
-// add samples to buffer (no checking for space, call sound_buffered first)
-int  sound_add(short *data0,int bytes)
+int sound_buffered(void)
 {
-    HRESULT e;
-    char *data=(char *)data0;
-
-    if(!initdone || !sbuf) return(-2);
-    if(bytes<=0 || bytes>65535) return(-1);
-
-
-    {
-        LPVOID  data1;
-        DWORD   size1;
-        LPVOID  data2;
-        DWORD   size2;
-        if((e=IDirectSoundBuffer_Lock(sbuf,wpos,bytes,&data1,&size1,&data2,&size2,0))!=DS_OK)
-        {
-            dserror(e,"add1");
-            return(1);
-        }
-        if(size1>0)
-        {
-            memcpy(data1,data,size1);
-            data+=size1;
-        }
-        if(size2>0)
-        {
-            memcpy(data2,data,size2);
-            data+=size2;
-        }
-        if((e=IDirectSoundBuffer_Unlock(sbuf,data1,size1,data2,size2))!=DS_OK)
-        {
-            dserror(e,"add2");
-            return(1);
-        }
-        // print("soundadd: to %06X,%04X (%p/%05X,%p%/05X)\n",wpos,bytes,data1,size1,data2,size2);
-        wpos+=bytes;
-        wpos&=(bufsize-1);
-    }
-
-    return(0);
+    XAUDIO2_VOICE_STATE state;
+    UINT64 played;
+    if (!voice) return 0;
+    IXAudio2SourceVoice_GetState(voice, &state, 0);
+    played = state.SamplesPlayed * 4;
+    return played < submitted ? (int)(submitted - played) : 0;
 }
 
-void sound_resync(int target)
+int sound_position(int *bufsizeptr)
 {
-    HRESULT e;
-    LPVOID  data1;
-    DWORD   size1;
-    LPVOID  data2;
-    DWORD   size2;
-    int playpos,safepos;
-    if(!initdone || !sbuf) return;
+    XAUDIO2_VOICE_STATE state;
+    if (bufsizeptr) *bufsizeptr = BUFSIZE;
+    if (!voice) return (int)(position_base % BUFSIZE);
+    IXAudio2SourceVoice_GetState(voice, &state, 0);
+    return (int)((position_base + state.SamplesPlayed * 4) % BUFSIZE);
+}
 
-    IDirectSoundBuffer_GetCurrentPosition(sbuf,&playpos,&safepos);
+/* NULL is internal silence; public sound_add rejects it. */
+static int enqueue(const void *data, unsigned bytes)
+{
+    XAUDIO2_VOICE_STATE state;
+    XAUDIO2_BUFFER buffer;
+    unsigned first;
+    if (!voice) return -2;
+    IXAudio2SourceVoice_GetState(voice, &state, 0);
+    /* FIFO completion means next_slot is free whenever the queue is not full.
+       Never advance the slot index on a rejected submission. */
+    if (state.BuffersQueued >= SLOT_COUNT ||
+        submitted - state.SamplesPlayed * 4 + bytes > BUFSIZE)
+        return 1;
+    if (data) memcpy(slots[next_slot], data, bytes);
+    else memset(slots[next_slot], 0, bytes);
+    memset(&buffer, 0, sizeof(buffer));
+    buffer.AudioBytes = bytes;
+    buffer.pAudioData = slots[next_slot];
+    if (xa_failed(IXAudio2SourceVoice_SubmitSourceBuffer(voice, &buffer, NULL),
+                  "submit")) return 1;
+    first = BUFSIZE - history_pos;
+    if (first > bytes) first = bytes;
+    memcpy(history + history_pos, slots[next_slot], first);
+    memcpy(history, slots[next_slot] + first, bytes - first);
+    history_pos = (history_pos + bytes) % BUFSIZE;
+    submitted += bytes;
+    next_slot = (next_slot + 1) % SLOT_COUNT;
+    return 0;
+}
 
-    wpos=(safepos+target)&(bufsize-1);
+int sound_add(short *data, int bytes)
+{
+    if (!voice) return -2;
+    if (!data || bytes <= 0 || bytes > 65535 || (bytes & 3)) return -1;
+    return enqueue(data, (unsigned)bytes);
+}
 
-    if((e=IDirectSoundBuffer_Lock(sbuf,safepos,target,&data1,&size1,&data2,&size2,0))!=DS_OK)
-    {
-        dserror(e,"");
-        return;
+static int prime(int target)
+{
+    while (target > 0) {
+        unsigned bytes = target > SLOT_BYTES ? SLOT_BYTES : (unsigned)target;
+        if (enqueue(NULL, bytes)) return -1;
+        target -= bytes;
     }
-    if(size1>0)
-    {
-        memset(data1,0,size1);
+    return 0;
+}
+
+int sound_start(int rate)
+{
+    if (voice) sound_stop();
+    if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) {
+        sound_stop();
+        return -1;
     }
-    if(size2>0)
-    {
-        memset(data2,0,size2);
+    if (sound_init(rate)) return -1;
+    bufrate = rate;
+    memset(history, 0, sizeof(history));
+    history_pos = 0;
+    if (create_source() || prime(20000) ||
+        xa_failed(IXAudio2SourceVoice_Start(voice, 0, XAUDIO2_COMMIT_NOW), "start")) {
+        sound_stop();
+        return -1;
     }
-    if((e=IDirectSoundBuffer_Unlock(sbuf,data1,size1,data2,size2))!=DS_OK)
-    {
-        dserror(e,"");
-        return;
+    print("sound: XAudio2 stereo PCM, %i Hz\n", rate);
+    return 0;
+}
+
+int sound_resync(int target)
+{
+    if (!voice) return -1;
+    /* Flush alone can leave the current buffer in use. Destroy before reusing
+       any slots, and carry SamplesPlayed forward so sync.c sees no jump. */
+    position_base = sound_position(NULL);
+    IXAudio2SourceVoice_DestroyVoice(voice);
+    voice = NULL;
+    next_slot = 0;
+    submitted = 0;
+    if (target < 0) target = 0;
+    if (target > BUFSIZE) target = BUFSIZE;
+    target &= ~3;
+    if (create_source() || prime(target) ||
+        xa_failed(IXAudio2SourceVoice_Start(voice, 0, XAUDIO2_COMMIT_NOW), "resync")) {
+        sound_stop();
+        return -1;
     }
+    return 0;
 }
 
 unsigned char wavheaderstereo[]={
@@ -330,35 +275,10 @@ void sound_addwavfile(char *file,short *data,int cnt,int stereo)
 
 void sound_debugsavebuffer(char *file)
 {
-    FILE *f1;
-    f1=fopen(file,"wb");
-    {
-        HRESULT e;
-        LPVOID  data1;
-        DWORD   size1;
-        LPVOID  data2;
-        DWORD   size2;
-        if((e=IDirectSoundBuffer_Lock(sbuf,0,bufsize,&data1,&size1,&data2,&size2,0))!=DS_OK)
-        {
-            dserror(e,"");
-            return;
-        }
-        if(size1>0)
-        {
-            fwrite(data1,1,size1,f1);
-        }
-        if(size2>0)
-        {
-            fwrite(data1,2,size2,f1);
-        }
-        if((e=IDirectSoundBuffer_Unlock(sbuf,data1,size1,data2,size2))!=DS_OK)
-        {
-            dserror(e,"");
-            return;
-        }
-        print("(%p/%05X,%p/%05X)\n",data1,size1,data2,size2);
-    }
-    fclose(f1);
-    print("sound: debugsavebuffer %s\n",file);
+    FILE *f = fopen(file, "wb");
+    if (!f) return;
+    fwrite(history, 1, sizeof(history), f);
+    fclose(f);
+    print("sound: debugsavebuffer %s\n", file);
 }
 

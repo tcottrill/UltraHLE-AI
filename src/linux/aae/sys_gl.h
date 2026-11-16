@@ -8,6 +8,8 @@
 // LinuxWindow::Create() calls this with its Display*/Window. Typed
 // void*/unsigned long so this header stays free of Xlib (Bool, None, ...).
 void sys_gl_set_x11_target(void* display, unsigned long window);
+// Adopt an already-created wxGLCanvas, matching its actual visual.
+bool sys_gl_adopt_x11_target(void* display, unsigned long window);
 
 // Call BEFORE creating the X window, and create it with the returned visual.
 // Returns an XVisualInfo* the caller must XFree(), or nullptr on failure.

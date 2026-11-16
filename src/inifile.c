@@ -1,4 +1,5 @@
 #include "ultra.h"
+#include "cpujit.h"
 
 ROMLIST romList; // the ROM browser's current entry (inifile_readtemp)
 
@@ -36,6 +37,25 @@ static int      nextpatchdma;
 
 static int      tempread;
 
+static int      coredefault; // GUI preference, interpreter until configured
+
+void inifile_setcoredefault(int jit)
+{
+    coredefault=!!jit;
+}
+
+void inifile_applycore(void)
+{
+    int jit=cart.cpucore ? cart.cpucore==2 : coredefault;
+    if(!cpu_jit_select(jit))
+    {
+        cpu_jit_select(0);
+        print("CPU core: Windows x64 JIT unavailable; using interpreter\n");
+    }
+    else print("CPU core: %s (%s)\n",cpu_jit_selected()?"experimental Windows x64 JIT":"interpreter",
+               cart.cpucore?"ultra.ini":"GUI default");
+}
+
 // legacypatches: the 1999 per-game patch= lines (stubs, pokes, rescans) were
 // workarounds for a far less complete emulator and now hide or break real
 // fixes. They are parsed but only applied when legacypatches=1 ([default]
@@ -64,6 +84,11 @@ static int      osmodeforce=-1;
 void inifile_forceosmode(int mode)
 {
     osmodeforce=mode;
+}
+
+int inifile_forcedosmode(void)
+{
+    return(osmodeforce);
 }
 
 int inifile_osmode(void)
@@ -274,6 +299,9 @@ void inifile_command(char *cmd)
         osmode=OSMODE_AUTO;
         rdramsize=RDRAMSIZE;
         softrdp=0;
+        cart.cpucore=0;
+        cart.cpuslice=0;
+        cart.hostpaced=0;
     }
     else IFIS(cmd,"rdram")
     {
@@ -324,6 +352,28 @@ void inifile_command(char *cmd)
     {
         cart.rspgfx=atoi(param);
     }
+    else IFIS(cmd,"rdptime")
+    {
+        cart.rdptime=atoi(param);
+    }
+    // (keys match by prefix: rdpscaleif has to be tested before rdpscale)
+    else IFIS(cmd,"rdpscaleif")
+    {
+        // *** HACK *** on top of the rdpscale hack: a peek at one game's own
+        // variable decides when the fudge factor counts (rdp.c gfx_rdpscale)
+        unsigned a=0,v=0;
+        if(sscanf(param,"%x:%x",&a,&v)==2) { cart.rdpscaleif[0]=a; cart.rdpscaleif[1]=v; }
+        else print("ultra.ini: rdpscaleif=%s? (ADDR:VALUE, hex)\n",param);
+    }
+    else IFIS(cmd,"rdpscale")
+    {
+        // *** HACK ***: a fudge factor, see gfx_rdpscale in rdp.c
+        cart.rdpscale=atoi(param);
+    }
+    else IFIS(cmd,"rsptime")
+    {
+        cart.rsptime=atoi(param);
+    }
     else IFIS(cmd,"rspaudio")
     {
         cart.rspaudio=atoi(param);
@@ -335,6 +385,25 @@ void inifile_command(char *cmd)
     else IFIS(cmd,"countperop")
     {
         cart.countperop=atoi(param);
+    }
+    else IFIS(cmd,"cpuslice")
+    {
+        cart.cpuslice=atoi(param);
+    }
+    else IFIS(cmd,"cpucore")
+    {
+        if(!_stricmp(param,"default")) cart.cpucore=0;
+        else if(!_stricmp(param,"interpreter")) cart.cpucore=1;
+        else if(!_stricmp(param,"jit")) cart.cpucore=2;
+        else if(!tempread) print("ultra.ini: cpucore=%s? (default, interpreter or jit)\n",param);
+    }
+    else IFIS(cmd,"countrate")
+    {
+        cart.countrate=atoi(param);
+    }
+    else IFIS(cmd,"hostpaced")
+    {
+        cart.hostpaced=atoi(param);
     }
     else IFIS(cmd,"gfxtime")
     {
@@ -490,9 +559,10 @@ void inifile_read(char *cartnamep)
         *line=0;
         fgets(line,255,f1);
 
-        // remove enter at end
+        // remove enter at end; a CRLF ini keeps its '\r' outside Windows
+        // text mode (Linux picker showed alttitle= names ending in '?')
         i=strlen(line);
-        if(line[i-1]=='\n') line[i-1]=0;
+        while(i>0 && (line[i-1]=='\n' || line[i-1]=='\r')) line[--i]=0;
 
         // remove comment
         p=line;

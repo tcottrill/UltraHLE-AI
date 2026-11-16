@@ -180,6 +180,7 @@ void x_clear(int writecolor,int writedepth,float cr,float cg,float cb)
     glClearDepth(1.0);
     if(writecolor>=1) bits|=GL_COLOR_BUFFER_BIT;
     if(writedepth>=1) bits|=GL_DEPTH_BUFFER_BIT;
+    if(bits && xg.rtton) xgl_rttdirty=1;
     if(bits) glClear(bits);
     // the render-mode masks are applied again at the next draw
 }

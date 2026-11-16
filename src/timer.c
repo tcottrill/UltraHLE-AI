@@ -127,6 +127,9 @@ typedef struct
 } SampleName;
 
 static DWORD64       sample_ip[SAMPLE_MAX];
+static DWORD64       sample_caller[SAMPLE_MAX]; // the emulator's frame under a sample outside the exe, 0: none
+static DWORD64       sample_exelo,sample_exehi; // the exe's image range
+static dword         sample_guestpc[SAMPLE_MAX]; // guest PC while the CPU thread is suspended
 static unsigned char sample_cls[SAMPLE_MAX]; // prof_opclass at each sample
 static volatile LONG sample_n,sample_on,sample_hold;
 static HANDLE        sample_target,sample_thread;
@@ -144,14 +147,47 @@ static DWORD WINAPI sample_main(LPVOID arg)
         Sleep(1);
         if(sample_hold || sample_n>=SAMPLE_MAX) continue;
         if(SuspendThread(sample_target)==(DWORD)-1) continue;
+#ifdef _WIN64
+        c.ContextFlags=CONTEXT_FULL;
+#else
         c.ContextFlags=CONTEXT_CONTROL;
+#endif
         if(GetThreadContext(sample_target,&c))
         {
 #ifdef _WIN64
             sample_ip[sample_n]=c.Rip;
+            // A sample in a system or driver DLL: walk up to the emulator's
+            // own function that called out, so the report can say who did.
+            sample_caller[sample_n]=0;
+            if(sample_exelo && (c.Rip<sample_exelo || c.Rip>=sample_exehi))
+            {
+                CONTEXT u=c;
+                int     depth;
+                for(depth=0;depth<48;depth++)
+                {
+                    DWORD64           base=0,establisher=0;
+                    PVOID             handler=NULL;
+                    PRUNTIME_FUNCTION f=RtlLookupFunctionEntry(u.Rip,&base,NULL);
+                    if(!f)
+                    { // a leaf: the return address is on top of the stack
+                        DWORD64 ret=0;
+                        if(!ReadProcessMemory(GetCurrentProcess(),(LPCVOID)u.Rsp,&ret,8,NULL)) break;
+                        u.Rip=ret;
+                        u.Rsp+=8;
+                    }
+                    else RtlVirtualUnwind(UNW_FLAG_NHANDLER,base,u.Rip,f,&u,&handler,&establisher,NULL);
+                    if(!u.Rip) break;
+                    if(u.Rip>=sample_exelo && u.Rip<sample_exehi)
+                    {
+                        sample_caller[sample_n]=u.Rip;
+                        break;
+                    }
+                }
+            }
 #else
             sample_ip[sample_n]=c.Eip;
 #endif
+            sample_guestpc[sample_n]=st.pc;
             sample_cls[sample_n++]=(unsigned char)prof_opclass;
         }
         ResumeThread(sample_target);
@@ -163,7 +199,7 @@ static DWORD WINAPI sample_main(LPVOID arg)
 void prof_sample(int on)
 {
     sample_on=on;
-    prof_opon=on;
+    prof_opon=(on==1); // 2: host functions only, the selected core keeps running
     prof_opclass=OPC_OUTSIDE;
     memset(prof_opcount,0,sizeof(prof_opcount));
     if(!on && sample_thread)
@@ -232,7 +268,7 @@ static volatile int  sample_on;
 void prof_sample(int on)
 {
     sample_on=on;
-    prof_opon=on;
+    prof_opon=(on==1); // 2: host functions only, the selected core keeps running
     prof_opclass=OPC_OUTSIDE;
     memset(prof_opcount,0,sizeof(prof_opcount));
 }
@@ -282,6 +318,14 @@ static void sample_report(double wall)
         if(!DuplicateHandle(GetCurrentProcess(),GetCurrentThread(),GetCurrentProcess(),
                             &sample_target,0,FALSE,DUPLICATE_SAME_ACCESS)) return;
         sample_n=0;
+#ifdef _WIN64
+        {
+            byte *image=(byte *)GetModuleHandle(NULL);
+            IMAGE_NT_HEADERS *nt=(IMAGE_NT_HEADERS *)(image+((IMAGE_DOS_HEADER *)image)->e_lfanew);
+            sample_exelo=(DWORD64)(uintptr_t)image;
+            sample_exehi=sample_exelo+nt->OptionalHeader.SizeOfImage;
+        }
+#endif
         sample_thread=CreateThread(NULL,0,sample_main,NULL,0,NULL);
         return;
     }
@@ -300,6 +344,37 @@ static void sample_report(double wall)
     for(i=0;i<n;i++) sample_name[sample_resolve(sample_ip[i])].count++;
     print("sample: %i samples\n",n);
     opclass_report(n,wall);
+    { // Diagnostic: 256-byte guest-code buckets, excluding host waits/rendering.
+        // Any address: games run from TLB-mapped code too (Conker's at
+        // 0x10000000 and 0x15000000, Factor 5's at 0x40000000). With
+        // `sample 2` the class is not tagged, so every sample counts.
+        #define GUESTBUCKETS 16384
+        static dword guestpc[GUESTBUCKETS];
+        static int   guest[GUESTBUCKETS];
+        int active=0;
+        memset(guest,0,sizeof(guest));
+        for(i=0;i<n;i++)
+            if(sample_cls[i]!=OPC_OUTSIDE || !prof_opon)
+            {
+                dword key=sample_guestpc[i]>>8;
+                int   h=(int)((key*2654435761u)>>18)&(GUESTBUCKETS-1),tries;
+                for(tries=0;tries<64 && guest[h] && guestpc[h]!=key;tries++) h=(h+1)&(GUESTBUCKETS-1);
+                if(guest[h] && guestpc[h]!=key) continue; // table crowded here: drop
+                guestpc[h]=key;
+                guest[h]++;
+                active++;
+            }
+        for(j=0;j<16 && active;j++)
+        {
+            best=0;
+            for(i=1;i<GUESTBUCKETS;i++) if(guest[i]>guest[best]) best=i;
+            if(!guest[best]) break;
+            print("guestpc: %08X %5.1f%% (%i/%i CPU samples)\n",
+                  guestpc[best]<<8,100.0*guest[best]/active,guest[best],active);
+            guest[best]=0;
+        }
+        #undef GUESTBUCKETS
+    }
     for(j=0;j<SAMPLE_TOP && n>0;j++)
     {
         best=0;
@@ -311,6 +386,23 @@ static void sample_report(double wall)
         print("sample: %5.1f%% %s\n",100.0*sample_name[best].count/n,sample_name[best].name);
         sample_name[best].count=0;
     }
+#ifdef _WIN64
+    // samples outside the exe, by the emulator function that called out
+    for(i=0;i<sample_names;i++) sample_name[i].count=0;
+    for(i=0;i<n;i++) if(sample_caller[i]) sample_name[sample_resolve(sample_caller[i])].count++;
+    for(j=0;j<12 && n>0;j++)
+    {
+        best=0;
+        for(i=1;i<sample_names;i++)
+        {
+            if(sample_name[i].count>sample_name[best].count) best=i;
+        }
+        if(sample_name[best].count<=0) break;
+        print("sample-via: %5.1f%% outside the exe, called from %s\n",
+              100.0*sample_name[best].count/n,sample_name[best].name);
+        sample_name[best].count=0;
+    }
+#endif
     sample_n=0;
     sample_hold=0;
 }
@@ -347,6 +439,37 @@ void prof_report(int retraces)
         double rms=ms[PROF_RSP]-ms[PROF_RDP];
         print("perf: cpu %.1f M instructions/s at %.1f ns, rsp %.1f M at %.1f ns\n",
             c/1e6,c>0?cms*1e6/c:0.0,r/1e6,r>0?rms*1e6/r:0.0);
+        {
+            extern qword cpu_idle_ops; // cpuc.c cpu_idleskip
+            static qword lastidle;
+            double idle=(double)(cpu_idle_ops-lastidle)/wall;
+            if(idle>0) print("perf: idle loop %.1f M instructions/s counted without running (%.0f%% of the CPU's)\n",
+                             idle/1e6,c>0?100.0*idle/c:0.0);
+            lastidle=cpu_idle_ops;
+        }
+        {
+            extern int rdp_presents[7]; // rdp.c
+            int k,total=0;
+            for(k=0;k<7;k++) total+=rdp_presents[k];
+            if(total)
+                print("perf: presents %.1f/s: VI origin %.1f, new image %.1f, other buffer %.1f, unasked %.1f, RDRAM picture %.1f, other %.1f; %.1f ms each\n",
+                      total/wall,rdp_presents[4]/wall,rdp_presents[1]/wall,rdp_presents[2]/wall,
+                      rdp_presents[5]/wall,rdp_presents[6]/wall,(rdp_presents[0]+rdp_presents[3])/wall,
+                      ms[PROF_PRESENT]*wall/total);
+            for(k=0;k<7;k++) rdp_presents[k]=0;
+        }
+#ifdef _WIN32
+        {
+            extern int    x_rttread_calls,x_rttread_pixels,x_rttread_skipped; // xgl_fbo.c
+            extern double x_rttread_ms;
+            if(x_rttread_calls || x_rttread_skipped)
+                print("perf: render-target readback %.0f calls/s, %.0f pixels each, %.1f ms/s (%.2f ms each), %.0f/s skipped as unchanged\n",
+                      x_rttread_calls/wall,x_rttread_calls?(double)x_rttread_pixels/x_rttread_calls:0.0,
+                      x_rttread_ms/wall,x_rttread_calls?x_rttread_ms/x_rttread_calls:0.0,x_rttread_skipped/wall);
+            x_rttread_calls=x_rttread_pixels=x_rttread_skipped=0;
+            x_rttread_ms=0;
+        }
+#endif
         lastcpu=cpu;
         lastrsp=rsp;
     }

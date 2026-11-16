@@ -48,13 +48,28 @@ typedef struct
     int    cic;       // CIC chip from the IPL3 word sum (boot.c), e.g. 6102
     int    keepframe; // don't clear the color buffer between frames (ultra.ini)
     int    countperop; // LLE: Count ticks per instruction, 0 = 3/4 (ultra.ini)
+    int    cpuslice;   // LLE: CPU instructions between RSP/interrupt updates; 0 = default
+    int    cpucore;    // 0 = GUI default, 1 = interpreter, 2 = Windows x64 JIT
+    int    countrate;  // LLE: Count ticks per instruction only, without countperop's
+                       // frame hold and CPU-timed AI (ultra.ini)
+    int    hostpaced;  // LLE: 1 = the old pacing: no instruction budget per frame, the
+                       // CPU runs until the host's retrace (ultra.ini hostpaced=1)
     int    pak;        // controller accessory: PAK_MEMORY (0), PAK_RUMBLE, PAK_NONE (ultra.ini pak=)
     int    rspgfx;     // LLE: gfx tasks run on the RSP interpreter, raw RDP (ultra.ini)
+    int    rdptime;    // LLE: the DP interrupt waits for the RDP's fill time, from the
+                       // pixels the task covered (ultra.ini rdptime=1; replaces gfxtime)
+    int    rdpscale;   // *** HACK ***: percent on the RDP time model, no hardware basis
+                       // (ultra.ini rdpscale=; see the HACK note at gfx_rdpscale in rdp.c)
+    dword  rdpscaleif[2]; // *** HACK ***: rdpscale counts only while the RDRAM word at
+                       // [0] holds the value [1] (ultra.ini rdpscaleif=ADDR:VALUE)
+    int    rsptime;    // LLE, HLE graphics: the task's microcode also runs on the RSP
+                       // interpreter, for its timing only (ultra.ini rsptime=1)
     int    musyxhle;   // MusyX audio tasks run by musyx.c, not the RSP (ultra.ini)
     int    rspaudio;   // audio tasks run their microcode on the RSP, no sound list HLE (ultra.ini)
     int    vifb;       // the game draws in its frame buffer with the CPU too: RDP drawing goes
                        // through RDRAM and the VI's buffer is what is shown (ultra.ini)
-    int    gfxtime;    // HLE: a gfx task reports done this many ms after it starts (ultra.ini)
+    int    gfxtime;    // a gfx task reports done this many ms after it starts (ultra.ini);
+                       // LLE: added to the DP interrupt's delay, in the game's time
     int    depthwrite; // copy GL depth to the N64 depth image at task completion
 
     // gfx and sound modes

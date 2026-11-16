@@ -321,6 +321,8 @@ void xgl_state_apply(void)
     // as Glide's GR_CMP_ALWAYS did.
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(depthfunc(xg.depthtest));
+    if(xg.depthclamp) glEnable(GL_DEPTH_CLAMP);
+    else              glDisable(GL_DEPTH_CLAMP);
     // decal/translucent z modes (x_zdecal > 1): the w path moves depth
     // nearer by the factor; screen depth (a_zs, the RDP's z/w) gets the
     // same nudge from a polygon offset

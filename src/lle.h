@@ -56,6 +56,10 @@ void  lle_event(int ev);         // os_event() in LLE mode: device completion ->
 void  lle_exception(int code);   // raise a CPU exception (SYSCALL, BREAK, trap)
 void  lle_rspinterrupt(int on);  // MI SP interrupt set/cleared by the RSP interpreter
 int   lle_mipending(dword bit);  // MI_INTR bit raised (not yet acknowledged)?
+void lle_gfxstart(void);         // a graphics task starts now (the RDP time model's reference)
+extern int cpu_overclock;        // lle.c: percent of the console's CPU speed (100 = as the console)
+extern int cpu_unthrottle;       // lle.c: test setting, the console's speed limits are off
+int   lle_paced(void);           // the CPU runs a frame's instructions, then waits for the retrace
 int   lle_framedone(void);       // countperop game has run its frame: wait for the retrace
 // screen size from VI_WIDTH, H_VIDEO, V_VIDEO, X_SCALE, Y_SCALE (LLE: the
 // registers at retrace; HLE: the game's osViSetMode)
@@ -115,11 +119,21 @@ void  cache_op(int op,dword a);     // the CACHE instruction
 void  cache_flushall(void);         // write back dirty D-cache lines (save state)
 void  cache_swapdirty(dword lo,dword hi); // dirty lines in lo..hi <-> RAM (call twice)
 void  cache_reset(void);            // invalidate both (reset, state load)
+void lle_audio_trace(const char *event,dword addr,dword len); // opt-in UHLE_AUDIO_TRACE
 // cpuc.c: a PC outside the sign-extended 32-bit space (st.pc low word,
 // cpu_pchi high word while cpu_pc64 is set)
 extern dword cpu_pchi;
 extern int   cpu_pc64;
 qword cpu_pc64get(void);
+extern int cpu_idle;               // cpuc.c: the game's idle loop ran in the last burst
+int   cpu_idlestate(void);         // ... and the CPU is still in it
+extern qword cpu_sidefx;           // cpuc.c: side effects counted, for cpu.c's wait-loop test
+extern int   cpu_spinwatch;        // cpuc.c: that test is running: stores of the same value don't count
+void  cpu_spinlogreset(void);      // cpuc.c: HLE stores logged during that test: start a new log
+int   cpu_spinrestored(void);      // ... and every logged word holds its old value again
+void  cpu_idlecredit(void);        // cpuc.c: count the rest of the burst as run
+void  sync_idlesleep(void);        // sync.c: HLE idle, 1 ms off unless the retrace is due
+extern qword cpu_idle_ops;         // instructions counted that way
 void  lle_eret(void);
 void  lle_tlbwi(void);
 void  lle_tlbwr(void);

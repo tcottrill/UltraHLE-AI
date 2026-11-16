@@ -55,6 +55,33 @@ typedef struct
     int     flip,tile;
 } TexRect;
 
+// What a graphics task did, for the task-time model (not built yet, see
+// docs/jit-handoff-2026-11-15.md):
+// the RSP's share is transforming vertices and setting up triangles, the
+// RDP's is filling pixels, at a rate that depends on the cycle type.
+// Tallied by dlist.c and rdp.c, read and cleared when the task's DP
+// interrupt is raised (gfxwork_emit). Areas are in N64 pixels, clipped to
+// the scissor.
+typedef struct
+{
+    unsigned cmds;       // display-list commands walked
+    unsigned vtx;        // vertices loaded
+    unsigned tri_in;     // triangle commands
+    unsigned tri_out;    // triangles that passed clipping and culling
+    unsigned tri_noarea; // ... of those, behind the eye or without a viewport: no area known
+    unsigned rects;      // fill and texture rectangles, sprite quads
+    unsigned rawtris;    // raw RDP triangle commands (rspgfx)
+    unsigned txtbytes;   // texture bytes the renderer looked at
+    double   px[4];      // pixels covered in 1-cycle, 2-cycle, copy and fill mode
+} GfxWork;
+extern GfxWork gfxwork;
+// The RDP's time for the task gfxwork_emit just closed, in RDP clock cycles
+// (62.5 MHz), and the percent applied to it (`rdpscale N`). Read by
+// lle_event for the DP interrupt when ultra.ini has rdptime=1.
+extern double gfx_rdpcycles;
+extern int    gfx_rdpscale;
+void gfxwork_emit(void); // the task is done: trace it (UHLE_GFX_TRACE) and start over
+
 // segments not really handled in rdp, but this rdp supports them too
 void rdp_segment(int seg,dword base);
 
@@ -78,6 +105,7 @@ void rdp_tri(int *vind);
 void rdp_fogrange(float min,float max); // set fog range (fogcolor used)
 void rdp_viewport(float xm,float ym,float xa,float ya);
 int  rdp_viewmirrored(void); // 3D viewport mirrors one axis (culling reverses)
+void rdp_setnonear(int on); // .NoN microcode: no near-plane clipping
 void rdp_gameviewport(float xm,float ym,float xa,float ya); // G_MV_VIEWPORT
 void rdp_flat(int flat);
 

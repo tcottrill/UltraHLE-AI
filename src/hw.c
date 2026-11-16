@@ -215,6 +215,7 @@ static int dp_hle_pending;
 static void hw_dp_complete(void)
 {
     dp_hle_pending=0;
+    gfxwork_emit();
     sync_gfxframedone();
     os_event(OS_EVENT_DP);
 }
@@ -260,7 +261,7 @@ void hw_sp_startgfx(void)
         // run in the same thread; a list the game is still writing
         // waits, and hw_sp_check resumes it
         if(dlist_execute(&st2.gfxtask)) spgfxexecuting=3;
-        else if(cart.gfxtime>0 && !st.lleos)
+        else if(cart.gfxtime>0 && !st.lleos && !cpu_unthrottle)
         { // gfxtime (ultra.ini): the RSP and RDP take time. Drawn at once,
           // Donkey Kong 64 rendered every retrace, twice the hardware's
           // rate; its intro cutscenes count frames while the story switches
@@ -367,6 +368,7 @@ void hw_sp_start(void)
         else
         {
             memcpy(&st2.gfxtask,&sptask,sizeof(OSTask_t));
+            if(st.lleos) lle_gfxstart();
             hw_sp_startgfx();
         }
     }
@@ -458,9 +460,31 @@ static void hw_sp_rspstatuswrite(dword status)
         if(two==2) spstatus|= flag[n];
     }
     LOGH("hw-sp: rsp command %08X status=%08X\n",status,spstatus);
+    // rsptime=1: a new task starts. The HLE draws its picture now; the
+    // microcode that runs next only gives the task its timing (rsp.c
+    // rsp_discard). A yielded task that is restarted was drawn already.
+    if(rsp_discard && sploaded && (status&1) && !(spstatus&1))
+    {
+        sploaded=0;
+        if(sptask.type==1 && !(sptask.flags&1) && st.graphicsenable>0)
+        {
+            memcpy(&st2.gfxtask,&sptask,sizeof(OSTask_t));
+            lle_gfxstart();
+            dlist_execute(&st2.gfxtask); // paused: hw_sp_timingsync resumes
+            st2.gfxdpsyncpending=0;      // the microcode's FULL_SYNC reports it
+        }
+    }
     // only HALT stops the RSP; BROKE is a flag left by the last BREAK
     // (n64-systemtest restarts it with 0x89, BROKE still set)
     if(!(spstatus&1) && ((status&5) || rsp_pending())) rsp_run();
+}
+
+// rsptime=1, the microcode reached its FULL_SYNC: an HLE list that paused
+// at a part the game hadn't written yet is complete by now
+void hw_sp_timingsync(void)
+{
+    dlist_resume();
+    st2.gfxdpsyncpending=0;
 }
 
 void hw_sp_statuswrite(void)
@@ -573,7 +597,10 @@ void hw_sp_dmawrite(void)
         // libultra task: HLE. rspgfx=1 (LLE): gfx tasks run their own
         // microcode on the interpreter, the RDP list drawn raw (Rogue
         // Squadron's Factor 5 microcode has no HLE)
-        if(sptask.type==1 && cart.rspgfx && st.lleos) sprsp=1;
+        // rsptime=1 (LLE): HLE graphics, and the microcode runs as well
+        // for the task's timing
+        if(sptask.type==1) rsp_discard=(st.lleos && cart.rsptime && !cart.rspgfx);
+        if(sptask.type==1 && (cart.rspgfx || cart.rsptime) && st.lleos) sprsp=1;
         else if(sptask.type==1 || sptask.type==2) sprsp=0;
         rsp_audiotask=(sptask.type==2); // its RSP time counts as sound
 
@@ -712,6 +739,7 @@ void hw_init(void)
     WSI[4]=NULLFILL;
     yieldwarned=0;
     dlist_newgame();
+    slist_newgame();
 }
 
 void hw_memio(void)

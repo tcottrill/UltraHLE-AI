@@ -61,6 +61,8 @@ void osStartThread(dword m_thread);
 void osSetThreadPri(dword m_thread,int pri);
 int  osGetThreadId(dword m_thread);
 int  osGetThreadPri(dword m_thread);
+dword osGetIntMask(void);
+dword osSetIntMask(dword mask);
 
 void  osCreateMesgQueue(dword m_queue,dword m_mesg,dword size);
 dword osSendMesg(dword m_queue,dword m_mesg,int block);
@@ -72,6 +74,7 @@ void osSetEventMessage(dword ev,dword m_queue,dword mesg);
 void os_event(dword ev);
 void os_stuffqueue(dword qid,dword msg);
 void os_switchcheck(void);
+qword os_spinhash(void); // HLE queue/thread state, for cpu.c's wait-loop test
 
 void osMapTLB(dword x,dword pagemask, dword m_ptr, dword a,dword b,dword c);
 

@@ -599,11 +599,16 @@ void p_osContReset(void)
     V0.d=osContReset(A0.d,A1.d);
 }
 
-// osGetIntMask/osSetIntMask: interrupt masking is not emulated in HLE, so
-// report OS_IM_ALL (everything enabled) instead of a stale v0
+// osGetIntMask/osSetIntMask: the running thread's mask (os.c); a thread that
+// masked every interrupt is not preempted
 void p_osIntMask(void)
 {
-    V0.d=0x003FFF01;
+    V0.d=osGetIntMask();
+}
+
+void p_osSetIntMask(void)
+{
+    V0.d=osSetIntMask(A0.d);
 }
 
 typedef void (*t_patchroutine)(void);
@@ -691,6 +696,7 @@ p_osIntMask,
 p_osDpGetStatus,
 p_osDpSetStatus,
 p_osEPiRawWriteIo,
+p_osSetIntMask,
 NULL};
 
 void op_patch(int patch)

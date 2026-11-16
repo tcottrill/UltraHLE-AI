@@ -38,13 +38,18 @@ void sync_audio(void)
     if(st2.audiorequest)
     {
         // slist.c has found audio and wants to enable
-        // directsound playback
+        // host audio playback
         if(!st2.audioon)
         {
             if(!st.audiorate) st.audiorate=32000;
             print("Sound initialized: %ihz\n",st.audiorate);
-            sound_init(st.audiorate);
-            sound_start(st.audiorate);
+            if(sound_init(st.audiorate) || sound_start(st.audiorate))
+            {
+                st2.audiorequest=0;
+                st2.frameus=1000000/(st.timing?50:60);
+                return;
+            }
+            lastsndpos=sound_position(NULL);
             playrate=st.audiorate;
             st2.audioon=1;
             remove("audio.wav");
@@ -58,7 +63,13 @@ void sync_audio(void)
     {
         print("Sound rate changed: %ihz\n",st.audiorate);
         sound_stop();
-        sound_start(st.audiorate);
+        if(sound_start(st.audiorate))
+        {
+            st2.audioon=0;
+            st2.frameus=1000000/(st.timing?50:60);
+            return;
+        }
+        lastsndpos=sound_position(NULL);
         playrate=st.audiorate;
     }
 
@@ -89,14 +100,24 @@ void sync_audio(void)
         {
             if(buffered>target*4)
             { // buffer overflowing, resync
-                sound_resync(target);
+                if(sound_resync(target))
+                {
+                    st2.audioon=0;
+                    st2.frameus=1000000/(st.timing?50:60);
+                    return;
+                }
                 st2.audiostatus=9;
                 st2.audioresync++;
                 st2.audiobufferedcnt+=0x10000;
             }
             else if(buffered<4000)
             { // ran out of buffer! (4K safety)
-                sound_resync(target*3);
+                if(sound_resync(target*3))
+                {
+                    st2.audioon=0;
+                    st2.frameus=1000000/(st.timing?50:60);
+                    return;
+                }
                 st2.audiostatus=-9;
                 st2.audioresync++;
                 st2.audiobufferedcnt+=0x10000;
@@ -352,6 +373,34 @@ void sync_gfxframedone(void)
     st.frames++;
 }
 
+// HLE OS mode, the game in its idle loop with this frame's idle instructions
+// counted (cpu.c): give the host a millisecond, unless the retrace is due.
+// cpu.c polls hardware and timers after each one.
+// Microseconds the emulation thread slept since the last statistics frame:
+// the status bar's IDLE (cpu.c cpu_updatestats). They were counted into
+// CPU, which read 99% for a game that sat idle most of the frame.
+int sync_usslept;
+// ... the part of it slept inside cpu.c's CPU time measurement (the HLE
+// idle sleep below is called from the middle of a burst). Left in, the
+// status bar read CPU 98% for BattleTanx while the process used a
+// quarter of a core.
+int sync_usslept_cpu;
+
+void sync_idlesleep(void)
+{
+    Timer slept;
+    if(st2.pendingretraces>0 || st2.usleft<1500) return;
+    timer_reset(&slept);
+    prof_begin(PROF_WAIT);
+    Sleep(1);
+    prof_end(PROF_WAIT);
+    {
+        int us=timer_us(&slept);
+        sync_usslept+=us;
+        sync_usslept_cpu+=us;
+    }
+}
+
 // called from cpu.c
 void sync_checkretrace(void)
 {
@@ -374,6 +423,7 @@ void sync_checkretrace(void)
         prof_begin(PROF_WAIT);
         while((left=st2.usleft-timer_us(&wait))>0) Sleep(left>2000?1:0);
         prof_end(PROF_WAIT);
+        sync_usslept+=timer_us(&wait);
         us=timer_usreset(&retracetimer);
         if(us>1000000 || us<0) us=0;
         st2.usleft-=us;
@@ -401,7 +451,7 @@ void sync_checkretrace(void)
         // and their AI buffers (timed in CPU time) made that much less
         // audio: Rogue Squadron's sound cut out while the host was idle a
         // third of the time.
-        if(st.lleos ? (cart.countperop<=0 || lle_framedone())
+        if(st.lleos ? (cart.countperop<=0 || cpu_unthrottle || lle_framedone())
                     : os_eventqueuefree(OS_EVENT_RETRACE))
         {
             cnt++;

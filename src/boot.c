@@ -241,5 +241,6 @@ void reset(void)
     }
 
     inifile_patches(0);
+    inifile_applycore();
 }
 

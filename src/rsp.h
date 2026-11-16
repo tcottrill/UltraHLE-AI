@@ -38,6 +38,8 @@ void rsp_run(void);
 void rsp_runfor(int instructions); // rsp_run with that many instructions
 int  rsp_pending(void);  // the RSP stopped polling SP_STATUS, run it again
 extern int rsp_audiotask; // an audio task is on the RSP: its time is sound time
+extern int rsp_discard;   // rsptime=1: the RSP runs a gfx task for its timing; its RDP list isn't drawn
+void hw_sp_timingsync(void); // hw.c: that task's FULL_SYNC (finish a paused HLE list)
 int  rsp_sliced(void);   // it stopped at the end of its slice: run it next burst
 
 // HLE OS mode: runs an OSTask (16 host-order words as in RDRAM) that has no

@@ -85,6 +85,27 @@ void sys_gl_set_x11_target(void* display, unsigned long window)
 	gWin = static_cast<GLXDrawable>(window);
 }
 
+bool sys_gl_adopt_x11_target(void* display, unsigned long window)
+{
+    Display* dpy=static_cast<Display*>(display);
+    XWindowAttributes attrs;
+    if(!dpy || !XGetWindowAttributes(dpy,window,&attrs)) return false;
+    const VisualID visual=XVisualIDFromVisual(attrs.visual);
+    int count=0;
+    GLXFBConfig* configs=glXGetFBConfigs(dpy,XScreenNumberOfScreen(attrs.screen),&count);
+    GLXFBConfig selected=nullptr;
+    for(int i=0;i<count;++i) {
+        int id=0, doublebuffer=0;
+        glXGetFBConfigAttrib(dpy,configs[i],GLX_VISUAL_ID,&id);
+        glXGetFBConfigAttrib(dpy,configs[i],GLX_DOUBLEBUFFER,&doublebuffer);
+        if(static_cast<VisualID>(id)==visual && doublebuffer) {selected=configs[i];break;}
+    }
+    if(configs) XFree(configs);
+    if(!selected) return false;
+    gFbc=selected; sys_gl_set_x11_target(display,window);
+    return true;
+}
+
 // -----------------------------------------------------------------------------
 // InitOpenGLContext (GLX)
 //

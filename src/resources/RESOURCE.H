@@ -119,6 +119,16 @@
 #define IDM_CONTROLLER_MOUSESEN         40029
 #define IDM_CONTROLLER_BUTTONS          40030
 #define IDM_CONTROLLER_CONFIGURE        40030
+#define IDM_CPU_INTERPRETER             40031
+#define IDM_CPU_JIT                     40032
+#define IDM_OPTIONS_UNTHROTTLE          40033
+#define IDM_SPEED_100                   40034
+#define IDM_SPEED_150                   40035
+#define IDM_SPEED_200                   40036
+#define IDM_SPEED_300                   40037
+#define IDM_OSMODE_INI                  40038
+#define IDM_OSMODE_LLE                  40039
+#define IDM_OSMODE_HLE                  40040
 
 // Next default values for new objects
 // 
@@ -127,7 +137,7 @@
 #define _APS_NO_MFC                     1
 #define _APS_3D_CONTROLS                     1
 #define _APS_NEXT_RESOURCE_VALUE        138
-#define _APS_NEXT_COMMAND_VALUE         40031
+#define _APS_NEXT_COMMAND_VALUE         40041
 #define _APS_NEXT_CONTROL_VALUE         1014
 #define _APS_NEXT_SYMED_VALUE           503
 #endif
