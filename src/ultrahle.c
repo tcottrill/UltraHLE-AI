@@ -153,15 +153,16 @@
 
    // Main Application Code Starts Here
 
-   // Keep the GUI default separate from the legacy, mixed-encoding game INI.
-   static char coreprefs[MAXFILE];
+   // Keep GUI preferences separate from the legacy, mixed-encoding game INI.
+   static char settingspath[MAXFILE];
 
-   static void loadcorepreference(void)
+   static void loadsettings(void)
    {
        char value[32];
-       snprintf(coreprefs,sizeof(coreprefs),"%sUltraHLE.settings.ini",init.rootpath);
-       GetPrivateProfileStringA("CPU","Core","interpreter",value,sizeof(value),coreprefs);
+       snprintf(settingspath,sizeof(settingspath),"%sUltraHLE.settings.ini",init.rootpath);
+       GetPrivateProfileStringA("CPU","Core","interpreter",value,sizeof(value),settingspath);
        inifile_setcoredefault(!_stricmp(value,"jit"));
+       xgl_set_vsync_preference(GetPrivateProfileIntA("Graphics","VSync",0,settingspath)!=0);
    }
 
    static void selectcorepreference(int jit)
@@ -171,8 +172,17 @@
        main_command(jit?"core jit":"core interpreter");
        if(main_commanderrors() || cpu_jit_selected()!=jit) return;
        inifile_setcoredefault(jit);
-       if(!WritePrivateProfileStringA("CPU","Core",jit?"jit":"interpreter",coreprefs))
+       if(!WritePrivateProfileStringA("CPU","Core",jit?"jit":"interpreter",settingspath))
            MessageBoxA(hwndMain,"The CPU core was changed, but its default could not be saved.",
+                       "UltraHLE",MB_OK|MB_ICONWARNING);
+   }
+
+   static void togglevsyncpreference(void)
+   {
+       int enabled=!xgl_vsync_preference();
+       xgl_set_vsync_preference(enabled);
+       if(!WritePrivateProfileStringA("Graphics","VSync",enabled?"1":"0",settingspath))
+           MessageBoxA(hwndMain,"The VSync preference was changed, but it could not be saved.",
                        "UltraHLE",MB_OK|MB_ICONWARNING);
    }
 
@@ -206,7 +216,7 @@
       // paths, that are used by listview. Also opens console window.
       bootlog("main_startup");
       main_startup();
-      loadcorepreference();
+      loadsettings();
 
       // Define the Primary Windows Class
 
@@ -317,6 +327,8 @@
       switch( message )
       {
          case WM_INITMENUPOPUP:
+            CheckMenuItem(GetMenu(hwnd),IDM_OPTIONS_VSYNC,MF_BYCOMMAND|
+                (xgl_vsync_preference()?MF_CHECKED:MF_UNCHECKED));
             CheckMenuRadioItem(GetMenu(hwnd),IDM_CPU_INTERPRETER,IDM_CPU_JIT,
                 cpu_jit_selected()?IDM_CPU_JIT:IDM_CPU_INTERPRETER,MF_BYCOMMAND);
             EnableMenuItem(GetMenu(hwnd),IDM_CPU_JIT,MF_BYCOMMAND|
@@ -506,6 +518,10 @@
                     case IDM_CPU_INTERPRETER:
                     case IDM_CPU_JIT:
                         selectcorepreference(LOWORD(wParam)==IDM_CPU_JIT);
+                        break;
+
+                    case IDM_OPTIONS_VSYNC:
+                        togglevsyncpreference();
                         break;
 					// Enable/Disable Sound Emulation
 

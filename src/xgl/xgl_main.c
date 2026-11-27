@@ -136,7 +136,7 @@ int x_open(void *hdc,void *hwnd,int width,int height,int buffers,int vsync)
     xgl_geom_default();
     x_reset();
     xgl_showwindow(width,height,1);
-    x_log("x_open: %ix%i vsync=%i\n",width,height,vsync);
+    x_log("x_open: %ix%i default_vsync=%i\n",width,height,vsync);
     return 1;
 }
 

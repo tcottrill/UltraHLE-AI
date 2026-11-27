@@ -1360,6 +1360,17 @@ static void cmd_sample(std::vector<std::string>& args)
     print("sampling profiler: %s\n", on ? "on" : "off");
 }
 
+// dcache 0|1: the D-cache model off or on (cpucache.c cache_dmodel), as the ini's dcache=
+static void cmd_dcache(std::vector<std::string>& args)
+{
+    if(*param(1, args))
+    {
+        cart.dcache = atoi(param(1, args)) != 0;
+        cache_setdmodel(st.lleos && cart.dcache);
+    }
+    print("D-cache model: %s\n", cache_dmodel ? "on" : "off (loads and stores go to memory)");
+}
+
 // countperop N: ultra.ini's countperop= for the loaded rom, for a test run
 static void cmd_countperop(std::vector<std::string>& args)
 {
@@ -1612,6 +1623,7 @@ void cmd_init()
     cmds["hostpaced"] = cmd_hostpaced;
     cmds["rspgfx"] = cmd_rspgfx;
     cmds["rsptime"] = cmd_rsptime;
+    cmds["dcache"] = cmd_dcache;
     cmds["rdptime"] = cmd_rdptime;
     cmds["rdpscale"] = cmd_rdpscale;
     cmds["rspaudio"] = cmd_rspaudio;

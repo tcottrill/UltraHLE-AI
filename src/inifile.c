@@ -386,6 +386,10 @@ void inifile_command(char *cmd)
     {
         cart.countperop=atoi(param);
     }
+    else IFIS(cmd,"dcache")
+    {
+        cart.dcache=atoi(param);
+    }
     else IFIS(cmd,"cpuslice")
     {
         cart.cpuslice=atoi(param);

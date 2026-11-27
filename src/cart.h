@@ -48,6 +48,7 @@ typedef struct
     int    cic;       // CIC chip from the IPL3 word sum (boot.c), e.g. 6102
     int    keepframe; // don't clear the color buffer between frames (ultra.ini)
     int    countperop; // LLE: Count ticks per instruction, 0 = 3/4 (ultra.ini)
+    int    dcache;     // LLE: 1 keeps the D-cache model (ultra.ini dcache=1); default off, see cpucache.c
     int    cpuslice;   // LLE: CPU instructions between RSP/interrupt updates; 0 = default
     int    cpucore;    // 0 = GUI default, 1 = interpreter, 2 = Windows x64 JIT
     int    countrate;  // LLE: Count ticks per instruction only, without countperop's

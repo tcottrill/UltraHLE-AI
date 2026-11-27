@@ -119,6 +119,8 @@ void  cache_op(int op,dword a);     // the CACHE instruction
 void  cache_flushall(void);         // write back dirty D-cache lines (save state)
 void  cache_swapdirty(dword lo,dword hi); // dirty lines in lo..hi <-> RAM (call twice)
 void  cache_reset(void);            // invalidate both (reset, state load)
+extern int cache_dmodel;            // 1: the D-cache is modelled, 0: loads and stores go to memory
+void  cache_setdmodel(int on);      // switch it (writes back, clears the recompiler's blocks)
 void lle_audio_trace(const char *event,dword addr,dword len); // opt-in UHLE_AUDIO_TRACE
 // cpuc.c: a PC outside the sign-extended 32-bit space (st.pc low word,
 // cpu_pchi high word while cpu_pc64 is set)

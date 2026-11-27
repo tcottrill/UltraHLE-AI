@@ -1748,6 +1748,8 @@ void lle_decide(int important,int importanttotal,int hasrescan)
         hasrescan?", ini rescans":"",
         inifile_osmode()!=OSMODE_AUTO?", set by osmode":"");
     init.visize=0;
+    // the D-cache model only on request (ultra.ini dcache=1, `dcache 1`)
+    cache_setdmodel(st.lleos && cart.dcache);
     if(!st.lleos) return;
 
     st.memiosp=1; // SP always through its registers

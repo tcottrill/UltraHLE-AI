@@ -23,11 +23,27 @@ void cpu_jit_memory(dword opcode, int bytes, int write);
 /* One instruction through the interpreter's own c_execop, from inside a block. */
 void cpu_jit_op(dword opcode);
 extern qword cpu_jit_inblock_ops;
+/* cpu_jit_op calls by kind (cumulative, like the other counters): 0..63 the
+   major opcode; COP1: the moves by rs, then S, D, W and L by func, then the
+   rest. Bucketed in cpuc.c cpu_jit_op, named in cpujit.cpp cpu_jit_stats. */
+#define JIT_HIST_COP1MOVE 64   /* + rs (0..15) */
+#define JIT_HIST_S        96   /* + func */
+#define JIT_HIST_D        160
+#define JIT_HIST_W        224
+#define JIT_HIST_L        288
+#define JIT_HIST_COP1REST 352
+#define JIT_HIST_SIZE     353
+extern qword cpu_jit_ophist[JIT_HIST_SIZE];
+extern qword cpu_jit_fp_sites; /* FPU instructions compiled natively */
+extern qword cpu_jit_direct_sites; /* loads and stores compiled as direct RAM access */
 /* cpuc.c's private pipeline variables, written directly by LLE blocks. */
 typedef struct {
     qword *icount, *next64, *brto64;
     dword *pcnext, *brto, *bthi;
     int *br, *bt64;
+    int *physnone;   /* cleared by the load/store fast path */
+    qword *sidefx;   /* cpu_sidefx: counted by every store and LWC1/LDC1 (cpuc.c op_readmem) */
+    dword *fprhi;    /* fpr_hi[32]: the FPU registers' upper halves (cpuc.c) */
 } CpuJitStatics;
 void cpu_jit_statics(CpuJitStatics *s);
 void cpu_jit_memio(void);

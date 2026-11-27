@@ -3308,8 +3308,25 @@ void cpu_jit_advance(int count)
    divide, trapping arithmetic, unaligned loads and stores), run where it
    stands in a block: the interpreter's instruction, pipeline and budget,
    without a trip through the dispatcher and the fetch. */
+qword cpu_jit_ophist[JIT_HIST_SIZE];
+
+static int cpu_jit_histkind(dword opcode)
+{
+    const int op=OP_OP(opcode),rs=OP_RS(opcode),fn=OP_FUNC(opcode);
+    if(op!=COP1) return(op);
+    switch(rs)
+    {
+    case 16: return(JIT_HIST_S+fn);
+    case 17: return(JIT_HIST_D+fn);
+    case 20: return(JIT_HIST_W+fn);
+    case 21: return(JIT_HIST_L+fn);
+    }
+    return(rs<16?JIT_HIST_COP1MOVE+rs:JIT_HIST_COP1REST);
+}
+
 void cpu_jit_op(dword opcode)
 {
+    cpu_jit_ophist[cpu_jit_histkind(opcode)]++;
     c_execop(opcode);
     st.bailout--;
     cpu_jit_inblock_ops++;
@@ -3328,6 +3345,9 @@ void cpu_jit_statics(CpuJitStatics *s)
     s->brto64=&lle_brto64;
     s->bt64=&lle_bt64;
     s->bthi=&lle_bthi;
+    s->physnone=&physnone;
+    s->sidefx=&cpu_sidefx;
+    s->fprhi=fpr_hi;
 }
 
 /* c_pipeline_end_lle's hardware hook after the delay slot of a JR $ra. */

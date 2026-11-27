@@ -166,6 +166,7 @@ BEGIN
         MENUITEM SEPARATOR
         MENUITEM "&Graphics Emulation",         IDM_OPTIONS_ENABLEGRAPHICS
         , CHECKED
+        MENUITEM "&VSync",                      IDM_OPTIONS_VSYNC
         POPUP "Screen &Resolution"
         BEGIN
             MENUITEM "&512 x 384",                  IDM_SCREENRES_512x384

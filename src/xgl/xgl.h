@@ -13,6 +13,10 @@ void  xgl_createwindow(void *hinstance,void *owner);
 // The game display window (HWND), or NULL before xgl_createwindow().
 void *xgl_window(void);
 
+// Win32 GUI preference. The rendering thread applies it at the next swap.
+void xgl_set_vsync_preference(int enabled);
+int  xgl_vsync_preference(void);
+
 #ifdef __cplusplus
 }
 #endif

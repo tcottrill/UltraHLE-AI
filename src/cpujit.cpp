@@ -16,12 +16,16 @@ using x86::rax; using x86::eax; using x86::al;
 using x86::rbx; using x86::rcx; using x86::ecx; using x86::cl;
 using x86::edx; using x86::dl; using x86::r8d; using x86::rsp;
 using x86::r8b; using x86::r9; using x86::r9d; using x86::r10;
-using x86::qword_ptr; using x86::dword_ptr;
+using x86::xmm0; using x86::xmm1;
+using x86::rdx; using x86::r10d; using x86::r10w; using x86::r10b;
+using x86::qword_ptr; using x86::dword_ptr; using x86::word_ptr; using x86::byte_ptr;
 
 qword cpu_jit_native_ops, cpu_jit_fallback_ops;
 qword cpu_jit_branches, cpu_jit_memory_ops;
 qword cpu_jit_chains;
 qword cpu_jit_inblock_ops;
+qword cpu_jit_direct_sites; // loads and stores compiled as direct RAM access
+qword cpu_jit_fp_sites;     // FPU instructions compiled natively
 
 namespace {
 using BlockFn = void (*)(State *);
@@ -264,6 +268,255 @@ void emit_link(Assembler& a,Link *L,const Label& done) {
     a.mov(qword_ptr(rax),r10);
     a.jmp(done);
 }
+// ---- direct RDRAM loads and stores --------------------------------------
+// With the D-cache model off (cpucache.c cache_dmodel) the interpreter's
+// fast path, op_k0addr, is a plain memory access: a sign-extended 32-bit
+// address in KSEG0, inside RDRAM, aligned. Generated code makes the same
+// tests and reads or writes the host's copy itself; anything else (mapped
+// data, KSEG1, hardware, a fault) takes cpu_jit_memory as before.
+// RDRAM is host-order 32-bit words: guest byte a is host byte a^3, a
+// halfword is at a^2, a doubleword is its high word first.
+byte *ram_host;   // host address of guest 0x80000000
+dword ram_bytes;
+int ram_state;    // 0 unknown, 1 usable, -1 KSEG0's RDRAM pages aren't one plain block
+bool ram_ready() {
+    if(!ram_state) {
+        ram_state=-1;
+        const dword pages=dword(mem.ramsize)>>12;
+        if(pages && !(mem.ramsize&0xfff) && mem.ramsize<=0x10000000 && statics_ready() &&
+           reach(hs.physnone) && reach(hs.sidefx)) {
+            byte *bias=mem.lookupr[0x80000];
+            bool same=true;
+            for(dword i=0;i<pages && same;i++)
+                same=mem.lookupr[0x80000+i]==bias && mem.lookupw[0x80000+i]==bias;
+            if(same) { ram_host=bias+0x80000000u; ram_bytes=dword(mem.ramsize); ram_state=1; }
+        }
+    }
+    return ram_state>0;
+}
+// `before` straight-line instructions are uncounted and stay so on the fast
+// path, where this one joins them. The slow path brings the state up to
+// date, calls the helper, leaves the block if it faulted or was cut short,
+// and otherwise takes the counts back by before+1: the caller's next sync
+// then counts them once and rewrites the PC fields.
+void direct_memory(Assembler& a,dword w,int bytes,bool write,int before,dword pc,const Label& done) {
+    const int rs=OP_RS(w), rt=OP_RT(w), size=bytes<0?-bytes:bytes;
+    const int32_t off=int32_t(int16_t(w));
+    Label slow=a.new_label(), join=a.new_label();
+    readreg(a,rax,rs);
+    if(off) a.add(rax,off);
+    a.movsxd(rcx,eax); a.cmp(rcx,rax); a.jne(slow);       // a sign-extended 32-bit address
+    a.mov(ecx,eax); a.add(ecx,int32_t(0x80000000u));      // offset into RDRAM if KSEG0
+    a.cmp(ecx,int32_t(ram_bytes)); a.jae(slow);           // (unsigned: also rejects other segments)
+    if(size>1) { a.test(al,size-1); a.jnz(slow); }
+    a.mov(rdx,imm(reinterpret_cast<uintptr_t>(ram_host)));
+    if(!write) {
+        switch(bytes) {
+        case -1: a.xor_(ecx,3); a.movsx(rax,byte_ptr(rdx,rcx)); break;
+        case  1: a.xor_(ecx,3); a.movzx(eax,byte_ptr(rdx,rcx)); break;
+        case -2: a.xor_(ecx,2); a.movsx(rax,word_ptr(rdx,rcx)); break;
+        case  2: a.xor_(ecx,2); a.movzx(eax,word_ptr(rdx,rcx)); break;
+        case  4: a.movsxd(rax,dword_ptr(rdx,rcx)); break;
+        default: a.mov(r10d,dword_ptr(rdx,rcx)); a.mov(eax,dword_ptr(rdx,rcx,0,4));
+                 a.shl(r10,32); a.or_(rax,r10); break;
+        }
+        writereg(a,rt,rax);
+    } else {
+        readreg(a,r10,rt);
+        switch(bytes) {
+        case 1: a.xor_(ecx,3); a.mov(byte_ptr(rdx,rcx),r10b); break;
+        case 2: a.xor_(ecx,2); a.mov(word_ptr(rdx,rcx),r10w); break;
+        case 4: a.mov(dword_ptr(rdx,rcx),r10d); break;
+        default: a.mov(dword_ptr(rdx,rcx,0,4),r10d); a.shr(r10,32);
+                 a.mov(dword_ptr(rdx,rcx),r10d); break;
+        }
+        a.add(g64(hs.sidefx),1);
+    }
+    a.mov(g32(hs.physnone),0);
+    a.jmp(join);
+    a.bind(slow);
+    sync_linear(a,before,pc);
+    a.mov(ecx,w); a.mov(edx,bytes); a.mov(r8d,write?1:0);
+    call(a,cpu_jit_memory);
+    a.cmp(field32(offsetof(State,pc)),pc+4); a.jne(done);
+    a.cmp(field32(offsetof(State,bailout)),0); a.jle(done);
+    sync_counts(a,-(before+1));
+    a.bind(join);
+    cpu_jit_direct_sites++;
+}
+// ---- native floating point (LLE fast blocks) ----------------------------
+// The interpreter's LLE FPU (cpuc.c op_fpu_lleop, after ares) computes on
+// the host and turns the host's exception flags into FCSR causes. The
+// common case does the same here without leaving generated code: operands
+// that are numbers, zeros or infinities, round to nearest, and a result
+// that raised nothing but "inexact" with that trap disabled. Anything else
+// (a NaN or denormal operand or result, another flag, another rounding
+// mode, an enabled trap, the other Status.FR layout) has changed no state
+// yet and runs the instruction through cpu_jit_op.
+// Registers (cpuc.c fpr_phys): FR=1 keeps register r in st.f[r] (low) and
+// fpr_hi[r]; FR=0 an even r in st.f[r], st.f[r+1] and an odd one in
+// fpr_hi[r-1], fpr_hi[r]. The layout is fixed when the block is compiled
+// and tested when it runs.
+x86::Mem fp_f(int r) { return field32(offsetof(State,f)+size_t(r&31)*sizeof(freg)); }
+x86::Mem fp_lo(int r,bool fr1) { r&=31; return (fr1 || !(r&1))?fp_f(r):g32(hs.fprhi+(r-1)); }
+x86::Mem fp_hi(int r,bool fr1) { r&=31; return (!fr1 && !(r&1))?fp_f(r+1):g32(hs.fprhi+r); }
+x86::Mem fp_status() { return field32(offsetof(State,mmu)+12*sizeof(qreg)); }
+// the slow half shared by every site: see direct_memory
+void fp_slow(Assembler& a,dword w,int before,dword pc,const Label& done) {
+    sync_linear(a,before,pc);
+    a.mov(ecx,w); call(a,cpu_jit_op);
+    a.cmp(field32(offsetof(State,pc)),pc+4); a.jne(done);
+    a.cmp(field32(offsetof(State,bailout)),0); a.jle(done);
+    sync_counts(a,-(before+1));
+}
+// false: not one of them, nothing emitted
+bool native_fp(Assembler& a,dword w,int before,dword pc,const Label& done,bool& store) {
+    const int op=OP_OP(w);
+    const bool fr1=(st.mmu[12].d&0x04000000u)!=0;
+    const bool mem=op==LWC1 || op==LDC1 || op==SWC1 || op==SDC1;
+    if(!mem && op!=COP1) return false;
+    if(!reach(hs.fprhi) || !reach(hs.fprhi+31)) return false;
+    if(mem && (cache_dmodel || !ram_ready())) return false;
+    if(!mem) {
+        const int fmt=OP_RS(w), fn=OP_FUNC(w);
+        if(fmt!=0 && fmt!=4 && fmt!=16 && fmt!=17) return false;
+        if((fmt==16 || fmt==17) && !(fn<=3 || fn==6 || fn>=48)) return false;
+    }
+    Label slow=a.new_label(), join=a.new_label();
+    // Status.CU1 set (else coprocessor unusable, lle_cop1unusable), and for
+    // the instructions that depend on it, the FR layout this was compiled for.
+    // LWC1, SWC1, MFC1 and MTC1 use st.f[r] in either layout.
+    const bool any_layout=op==LWC1 || op==SWC1 || (op==COP1 && (OP_RS(w)==0 || OP_RS(w)==4));
+    auto guard=[&]() {
+        if(any_layout) { a.test(fp_status(),int32_t(0x20000000)); a.jz(slow); return; }
+        a.mov(eax,fp_status()); a.and_(eax,int32_t(0x24000000));
+        a.cmp(eax,int32_t(0x20000000|(fr1?0x04000000:0))); a.jne(slow);
+    };
+    if(mem) {
+        const int rs=OP_RS(w), rt=OP_RT(w);
+        const bool wide=op==LDC1 || op==SDC1;
+        const int32_t off=int32_t(int16_t(w));
+        const int r64=fr1?rt:(rt&30); // fpr_get64/fpr_set64
+        guard();
+        readreg(a,rax,rs);
+        if(off) a.add(rax,off);
+        a.movsxd(rcx,eax); a.cmp(rcx,rax); a.jne(slow);
+        a.mov(ecx,eax); a.add(ecx,int32_t(0x80000000u));
+        a.cmp(ecx,int32_t(ram_bytes)); a.jae(slow);
+        a.test(al,wide?7:3); a.jnz(slow);
+        a.mov(rdx,imm(reinterpret_cast<uintptr_t>(ram_host)));
+        switch(op) {
+        case LWC1:
+            a.mov(eax,dword_ptr(rdx,rcx)); a.mov(fp_f(rt),eax);
+            a.add(g64(hs.sidefx),1);
+            break;
+        case LDC1: // the high word first
+            a.mov(eax,dword_ptr(rdx,rcx)); a.mov(r10d,dword_ptr(rdx,rcx,0,4));
+            a.mov(fp_f(r64),r10d);
+            a.mov(fr1?g32(hs.fprhi+r64):fp_f(r64+1),eax);
+            a.add(g64(hs.sidefx),1);
+            break;
+        case SWC1:
+            a.mov(eax,fp_f(rt)); a.mov(dword_ptr(rdx,rcx),eax);
+            a.add(g64(hs.sidefx),1);
+            store=true;
+            break;
+        default: // SDC1
+            a.mov(eax,fr1?g32(hs.fprhi+r64):fp_f(r64+1)); a.mov(r10d,fp_f(r64));
+            a.mov(dword_ptr(rdx,rcx),eax); a.mov(dword_ptr(rdx,rcx,0,4),r10d);
+            a.add(g64(hs.sidefx),1);
+            store=true;
+            break;
+        }
+        a.mov(g32(hs.physnone),0);
+    } else {
+        const int fmt=OP_RS(w), fn=OP_FUNC(w), ft=OP_RT(w), fsr=OP_RD(w), fd=OP_SHAMT(w);
+        guard();
+        const bool single=fmt==16;
+        const int fs=fr1?fsr:(fsr&30); // fpu_fs
+        const x86::Mem fcr=field32(offsetof(State,fcr31));
+        const x86::Mem tmp=dword_ptr(rsp,0); // shadow space, free between calls
+        auto load=[&](const x86::Vec& x,int r) {
+            if(single) a.movd(x,fp_lo(r,fr1));
+            else {
+                a.mov(eax,fp_lo(r,fr1)); a.mov(ecx,fp_hi(r,fr1));
+                a.shl(rcx,32); a.or_(rax,rcx); a.movq(x,rax);
+            }
+        };
+        if(fmt==0) { // MFC1: the low word of st.f[fs], sign-extended
+            if(ft) { a.movsxd(rax,fp_f(fsr)); writereg(a,ft,rax); }
+        } else if(fmt==4) { // MTC1
+            readreg(a,rax,ft); a.mov(fp_f(fsr),eax);
+        } else if(fn<=3) { // ADD SUB MUL DIV
+            a.test(fcr,3); a.jnz(slow);                 // round to nearest only
+            load(xmm0,fs); load(xmm1,ft);
+            { // host_clearexc: ldmxcsr is slow, so only when a flag is set
+                Label clear=a.new_label();
+                a.stmxcsr(tmp); a.test(tmp,0x3f); a.jz(clear);
+                a.and_(tmp,int32_t(~0x3f)); a.ldmxcsr(tmp);
+                a.bind(clear);
+            }
+            if(single) switch(fn) {
+                case 0: a.addss(xmm0,xmm1); break; case 1: a.subss(xmm0,xmm1); break;
+                case 2: a.mulss(xmm0,xmm1); break; default: a.divss(xmm0,xmm1); break;
+            } else switch(fn) {
+                case 0: a.addsd(xmm0,xmm1); break; case 1: a.subsd(xmm0,xmm1); break;
+                case 2: a.mulsd(xmm0,xmm1); break; default: a.divsd(xmm0,xmm1); break;
+            }
+            a.stmxcsr(tmp); a.mov(edx,tmp);
+            a.test(edx,0x1f); a.jnz(slow);              // invalid, denormal operand, /0, overflow, underflow
+            if(single) a.ucomiss(xmm0,xmm0); else a.ucomisd(xmm0,xmm0);
+            a.jp(slow);                                 // a NaN (a quiet NaN operand raises nothing)
+            // a denormal result that is exact raises no host flag: exponent 0, mantissa not
+            {
+                Label notden=a.new_label();
+                if(single) {
+                    a.movd(eax,xmm0);
+                    a.test(eax,int32_t(0x7f800000)); a.jnz(notden);
+                    a.test(eax,int32_t(0x007fffff)); a.jnz(slow);
+                } else {
+                    a.movq(rax,xmm0); a.shl(rax,1);     // the sign out
+                    a.mov(rcx,rax); a.shr(rcx,53); a.jnz(notden);
+                    a.test(rax,rax); a.jnz(slow);
+                }
+                a.bind(notden);
+            }
+            Label exact=a.new_label();
+            a.mov(ecx,fcr); a.and_(ecx,int32_t(~0x0003f000));
+            a.test(edx,0x20); a.jz(exact);
+            a.test(ecx,0x80); a.jnz(slow);              // the inexact trap is enabled
+            a.or_(ecx,0x1004);                          // cause and flag I
+            a.bind(exact);
+            a.mov(fcr,ecx);
+            if(single) { a.movd(fp_lo(fd,fr1),xmm0); a.mov(fp_hi(fd,fr1),0); }
+            else {
+                a.movq(rax,xmm0); a.mov(fp_lo(fd,fr1),eax);
+                a.shr(rax,32); a.mov(fp_hi(fd,fr1),eax);
+            }
+        } else if(fn==6) { // MOV: all 64 bits, no causes
+            a.mov(eax,fp_lo(fs,fr1)); a.mov(ecx,fp_hi(fs,fr1));
+            a.mov(fp_lo(fd,fr1),eax); a.mov(fp_hi(fd,fr1),ecx);
+        } else if(fn>=48) { // C.cond: bit 1 equal, bit 2 less; unordered goes the slow way
+            load(xmm0,fs); load(xmm1,ft);
+            if(single) a.ucomiss(xmm0,xmm1); else a.ucomisd(xmm0,xmm1);
+            a.jp(slow);
+            switch(fn&6) {
+            case 0: a.mov(eax,0); break;
+            case 2: a.sete(al); a.movzx(eax,al); break;
+            case 4: a.setb(al); a.movzx(eax,al); break;
+            default: a.setbe(al); a.movzx(eax,al); break;
+            }
+            a.and_(fcr,int32_t(~0x0003f000));
+            a.mov(field32(offsetof(State,fputrue)),eax);
+        }
+    }
+    a.jmp(join);
+    a.bind(slow);
+    fp_slow(a,w,before,pc,done);
+    a.bind(join);
+    cpu_jit_fp_sites++;
+    return true;
+}
 bool alu_ok(dword w) {
     CodeHolder scratch;
     if(scratch.init(runtime.environment())!=Error::kOk) return false;
@@ -426,6 +679,7 @@ bool compile(Block& b) {
     Label tail=a.new_label();
     int nlinks=0;
     bool nopslot=false; // the block ends with a NOP in a delay slot ...
+    bool cop0=false;    // an earlier instruction of the block may have changed Status
     dword slotpc=0;     // ... at this address
     if(fast) b.links=new Link[kLinks]{};
     auto flush=[&]() {
@@ -459,12 +713,30 @@ bool compile(Block& b) {
         // A branch in a delay slot is unusual but has defined interpreter
         // pipeline behavior; leave it to the interpreter initially.
         if(kind>=0 && delay) break;
+        if(bytes && fast && !delay && !cop0 && !cache_dmodel && ram_ready()) {
+            direct_memory(a,w,bytes,write,pending,pc,done);
+            pending++; b.count++; next=pc+4;
+            if(write) has_store=true;
+            continue;
+        }
+        if(inblock && fast && !delay && !cop0) {
+            bool stores=false;
+            if(native_fp(a,w,pending,pc,done,stores)) {
+                pending++; b.count++; next=pc+4;
+                if(stores) has_store=true;
+                continue;
+            }
+        }
         flush();
         b.count++; next=pc+4;
         if(kind>=0) { branch(a,w,kind); delay=true; }
         else {
             if(inblock) {
                 a.mov(ecx,w); call(a,cpu_jit_op);
+                // kernel mode and Status are no longer certain. Not reached
+                // today (inblock_kind has no COP0, so MTC0 ends the block);
+                // kept so that adding COP0 there can't skip the guards.
+                if(OP_OP(w)==0x10) cop0=true;
                 write=inblock==2;
             } else {
                 a.mov(ecx,w); a.mov(edx,bytes); a.mov(r8d,write?1:0);
@@ -568,6 +840,7 @@ void cpu_jit_clear(void) {
     clear_pending=false;
     for(auto& b:blocks) { delete[] b.links; b=Block{}; }
     pending_link=nullptr;
+    ram_state=0;
     // The pinned allocator's soft reset reinserts a retained block without
     // clearing its ArenaTree links. Once allocations span several blocks this
     // asserts (or retains dangling links in release). Discard every block.
@@ -577,6 +850,22 @@ void cpu_jit_stats(void) {
     print("x64 JIT: %s, %llu compiled blocks, %llu native instructions, %llu fallback, %llu branches, %llu memory\n",
           selected?"selected":"off",compiled,cpu_jit_native_ops,cpu_jit_fallback_ops,cpu_jit_branches,cpu_jit_memory_ops);
     print("x64 JIT: %llu blocks replaced by another address, %llu by changed code, %llu chained exits, %llu interpreted in a block\n",replaced,changed,cpu_jit_chains,cpu_jit_inblock_ops);
+    print("x64 JIT: %llu direct RAM sites, %llu native FPU sites compiled\n",cpu_jit_direct_sites,cpu_jit_fp_sites);
+    { // what the interpreter still runs inside blocks, the largest first
+        static const char *group[6]={"op","cop1 move","S","D","W","L"};
+        static const int start[7]={0,JIT_HIST_COP1MOVE,JIT_HIST_S,JIT_HIST_D,JIT_HIST_W,JIT_HIST_L,JIT_HIST_COP1REST};
+        bool used[JIT_HIST_SIZE]={};
+        for(int n=0;n<14;n++) {
+            int best=-1;
+            for(int k=0;k<JIT_HIST_SIZE;k++) if(!used[k] && cpu_jit_ophist[k] && (best<0 || cpu_jit_ophist[k]>cpu_jit_ophist[best])) best=k;
+            if(best<0) break;
+            used[best]=true;
+            int g=0;
+            while(g<6 && best>=start[g+1]) g++;
+            if(g==6) print("x64 JIT:   in-block cop1 other: %llu\n",cpu_jit_ophist[best]);
+            else print("x64 JIT:   in-block %s %i: %llu\n",group[g],best-start[g],cpu_jit_ophist[best]);
+        }
+    }
 }
 void cpu_jit_exec(void) {
     if(!selected || failed || st.breakpoints || st.dumpops || st.dumptrace || prof_opon) { c_exec(); return; }

@@ -9,6 +9,8 @@ static HWND          hwnd;
 static HDC           hdc;
 static HGLRC         hrc;
 static LARGE_INTEGER timebase,timefreq;
+static volatile LONG vsync_preference=-1; // unset until the GUI loads its settings
+static int           default_interval,last_requested_interval=-1;
 
 void x_timereset(void)
 {
@@ -127,13 +129,41 @@ void xgl_ctx_destroy(void)
     }
 }
 
+void xgl_set_vsync_preference(int enabled)
+{
+    InterlockedExchange(&vsync_preference,enabled!=0);
+}
+
+int xgl_vsync_preference(void)
+{
+    return (int)InterlockedCompareExchange(&vsync_preference,0,0);
+}
+
+static void apply_swap_interval(void)
+{
+    int interval=xgl_vsync_preference();
+    if(interval<0) interval=default_interval;
+    if(interval==last_requested_interval) return;
+    last_requested_interval=interval;
+
+    if(!wglSwapIntervalEXT)
+        x_log("WGL swap control unavailable\n");
+    else if(!wglSwapIntervalEXT(interval))
+        x_log("WGL swap interval %d failed (error %lu)\n",interval,GetLastError());
+    else if(wglGetSwapIntervalEXT)
+        x_log("WGL swap interval: %d\n",wglGetSwapIntervalEXT());
+}
+
 void xgl_ctx_vsync(int on)
 {
-    if(wglSwapIntervalEXT) wglSwapIntervalEXT(on?1:0);
+    default_interval=on!=0;
+    last_requested_interval=-1;
+    apply_swap_interval();
 }
 
 void xgl_ctx_swap(void)
 {
+    apply_swap_interval();
     SwapBuffers(hdc);
 }
 

@@ -242,7 +242,10 @@ typedef struct
 
     int       nexttexturetile;
     int       texturetile;
+    int       nexttexturelevel; // maximum mip level, -1 for texture rectangles
+    int       texturesecond;   // second texture's offset from the active tile
     int       tritile;      // G_TEXTURE's tile, for HLE triangles
+    int       trilevel;     // G_TEXTURE's maximum mip level
 
     int       rectmode;
     int       rectclamp;         // queued texture rectangles sample inside their tile: 1 s, 2 t; 4 point sampled (x_rectclamp)
@@ -2531,7 +2534,7 @@ void txt_setscales(int tile)
 
 void txt_select(int tile)
 {
-    Tile    *t=TEXTILE(tile);
+    Tile    *t=TEXTILE(tile==1?rst.texturesecond:tile);
     Texture *txt=rst.txt+t->texture;
 
     if(st.dumpgfx) logd("\n+tile SELECT tile %i txt %i",tile,t->texture);
@@ -2545,9 +2548,11 @@ void txt_select2(int tile1,int tile2)
     Texture *txt;
     int      xh1,xh2;
 
+    if(tile1==1) tile1=rst.texturesecond;
+    if(tile2==1) tile2=rst.texturesecond;
     t=TEXTILE(tile2);
     txt=rst.txt+t->texture;
-    if(st.dumpgfx) logd("\n+tile SELECT-MT1 tile %i txt %i",tile1,t->texture);
+    if(st.dumpgfx) logd("\n+tile SELECT-MT2 tile %i txt %i",(int)(t-rst.tile),t->texture);
     xh2=txt->xhandle;
     txt_setscales(tile2);
 
@@ -2558,7 +2563,7 @@ void txt_select2(int tile1,int tile2)
 
     t=TEXTILE(tile1);
     txt=rst.txt+t->texture;
-    if(st.dumpgfx) logd("\n+tile SELECT-MT2 tile %i txt %i",tile2,t->texture);
+    if(st.dumpgfx) logd("\n+tile SELECT-MT1 tile %i txt %i",(int)(t-rst.tile),t->texture);
     xh1=txt->xhandle;
     txt_setscales(tile1);
 
@@ -4126,22 +4131,28 @@ void rdp_setnonear(int on)
     rst.rectmode=-1; // viewport() skips when the draw mode is unchanged
 }
 
-static void settexturetile(int tile)
+static void settexturetile(int tile,int level)
 {
-    if(tile<8 && tile!=rst.nexttexturetile)
+    if(tile<8 && (tile!=rst.nexttexturetile || level!=rst.nexttexturelevel))
     {
         // only newmode() applies the tile: without a mode change, prims
         // drawn with the old and new tile were batched and all used one
         // (F-Zero X switches G_TEXTURE tiles 1-3 between machine parts)
         rst.nexttexturetile=tile;
-        rst.modechange=rst.txtchange=1;
+        rst.nexttexturelevel=level;
+        if(!rst.modechange) rst.modechange=1;
+        rst.txtchange=1;
     }
 }
 
 void rdp_texture(int on,int tile,int level)
 {
-    if(tile<8) rst.tritile=tile;
-    settexturetile(tile);
+    if(tile<8)
+    {
+        rst.tritile=tile;
+        rst.trilevel=level;
+    }
+    settexturetile(tile,level);
 }
 
 void rdp_fogrange(float min,float max)
@@ -4208,7 +4219,7 @@ void rdp_tri(int *vind)
 
     rst.tris++;
 
-    settexturetile(rst.tritile); // back from a texture rectangle's own tile
+    settexturetile(rst.tritile,rst.trilevel); // restore triangle texture state
     viewport(0);
     if(rst.modechange) newmode();
 
@@ -6559,6 +6570,7 @@ void newmode(void) // setmode
 {
     dword m0,m1;    // mode bits    (set by IFCHANGED)
     dword m0c,m1c;  // bits changed (set by IFCHANGED)
+    int secondtile;
 
     if(st.dumpgfx)
     {
@@ -6601,6 +6613,17 @@ void newmode(void) // setmode
         if(st.dumpgfx) dump_other(m0,m1);
     }
 
+    // With texture LOD on and detail textures off, a level-zero triangle
+    // is already at its last mip level. Both samples come from the base
+    // tile. Chopper Attack uses the second sample's alpha for coverage.
+    secondtile=!(rst.s_cycles==2 && rst.nexttexturelevel==0 &&
+                 (m0&0x50000)==0x10000);
+    if(secondtile!=rst.texturesecond)
+    {
+        rst.texturesecond=secondtile;
+        rst.txtchange=1;
+    }
+
     m0=rst.combine0[0];
     m1=rst.combine1[0];
     m0c=m0^rst.combine0[1];
@@ -6619,8 +6642,8 @@ void newmode(void) // setmode
     // digits, which kept the font loaded before (glyphs cut to pieces)
     if(rst.txtchange && COM.texenable)
     {
-        if(COM.texenable&2) txt_prepare(1);
-        if(COM.texenable&1) txt_prepare(0);
+        if((COM.texenable&2) && rst.texturesecond) txt_prepare(1);
+        if((COM.texenable&1) || !rst.texturesecond) txt_prepare(0);
         rst.txtchange=0;
     }
 
@@ -6729,14 +6752,10 @@ static void opendisplay(void)
     print("Graphics initialized: %ix%i\n",init.gfxwid,init.gfxhig);
 
     x_init();
-    //x_open(NULL,NULL,init.gfxwid,init.gfxhig,2,1);
-      {
-         // No swap interval: the emulator paces frames itself (sync.c), and
-         // a swap that waits for the monitor does it on the emulation
-         // thread. Shadows of the Empire presents 60 times a second and
-         // spent 11 to 15 ms in each, two thirds of the CPU's time.
-         x_open(NULL,NULL,init.gfxwid,init.gfxhig,2,0);
-      }
+    // The emulator paces frames itself (sync.c). Default to immediate swaps
+    // because waiting for the monitor takes time on the emulation thread.
+    // The Windows Options menu can override this default.
+    x_open(NULL,NULL,init.gfxwid,init.gfxhig,2,0);
     rst.fullscreen=1;
 
     if(!init.novoodoo2 && x_combine2(X_WHITE,X_WHITE,0)==0) rst.dualtmu=1;
@@ -7798,7 +7817,7 @@ int rdp_cmd(dword *cmd)
         rst.texrect.x1=0.25*FIELD(cmd[1],12,12);
         rst.texrect.y1=0.25*FIELD(cmd[1],0,12);
         rst.texrect.tile=FIELD(cmd[1],24,3);
-        settexturetile(rst.texrect.tile); // its own tile, not G_TEXTURE's
+        settexturetile(rst.texrect.tile,-1);
         rst.wordsleft=2;
         rst.wordcmd=0xe5;
         if(st.dumpgfx)
@@ -7818,7 +7837,7 @@ int rdp_cmd(dword *cmd)
         rst.texrect.x1=0.25*FIELD(cmd[1],12,12);
         rst.texrect.y1=0.25*FIELD(cmd[1],0,12);
         rst.texrect.tile=FIELD(cmd[1],24,3);
-        settexturetile(rst.texrect.tile); // its own tile, not G_TEXTURE's
+        settexturetile(rst.texrect.tile,-1);
         rst.wordsleft=2;
         rst.wordcmd=0xe4;
         if(st.dumpgfx)
@@ -7895,6 +7914,9 @@ void rdp_framestart(void)
     rst.lastzmode=-1;
 
     rst.nexttexturetile=rst.texturetile=rst.tritile=0;
+    rst.nexttexturelevel=-1;
+    rst.trilevel=0;
+    rst.texturesecond=1;
 
     rst.starttimeus=timer_us(&st2.timer);
 
@@ -8162,7 +8184,7 @@ static void rawtri(const dword *w)
         for(i=0;i<n;i++) logd(" (%.2f,%.2f)",pt[i][0],pt[i][1]);
     }
 
-    if(tx) rdp_texture(1,tile,0);
+    if(tx) rdp_texture(1,tile,(w[0]>>19)&7);
     rst.tris++;
     // full screen as rectangles, but not rectangle mode 1: that has no
     // shade (drawprims_n64), and Rogue Squadron's TEXEL0*SHADE went black
@@ -8257,7 +8279,6 @@ void rdp_rawcmd(const dword *w,int words)
     case 0x24: case 0x25: // texture rectangle: 128 bits
         if(words<4) break;
         rst.rectzon=(rst.other1[0]>>2)&1; // primitive depth
-        rdp_texture(1,(w[1]>>24)&7,0);
         rdp_cmd(cmd);
         cmd[0]=0; cmd[1]=w[2]; rdp_cmd(cmd); // s,t
         cmd[0]=0; cmd[1]=w[3]; rdp_cmd(cmd); // dsdx,dtdy

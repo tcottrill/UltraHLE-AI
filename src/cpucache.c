@@ -93,6 +93,26 @@ static void  ram_write(dword pa,dword v) { mem_write32(0xA0000000|pa,v); }
 ** D-cache
 */
 
+// The D-cache model can be switched off (the default for games, ultra.ini
+// dcache=1 keeps it: n64-systemtest tests the cache). Off, every load and
+// store goes straight to memory for both cores, the D-cache CACHE
+// operations do nothing, and the recompiler may read and write RDRAM in
+// generated code (cpujit.cpp direct_memory). The I-cache is not touched
+// by this: blocks are identified by its lines. A game that relied on a
+// store staying invisible in RAM until its line is written back would
+// differ; none is known.
+int cache_dmodel=1;
+
+void cache_setdmodel(int on)
+{
+    on=on?1:0;
+    if(on==cache_dmodel) return;
+    if(cache_dmodel) cache_flushall(); // RAM gets what only the cache held
+    memset(dcache,0,sizeof(dcache));
+    cache_dmodel=on;
+    cpu_jit_clear(); // blocks compiled for one mode must not run in the other
+}
+
 static DLine *dline(dword vaddr)
 {
     return(&dcache[(vaddr>>4)&0x1ff]);
@@ -141,6 +161,7 @@ static DLine *dline_get(dword vaddr,dword pa)
 dword cache_read32(dword a)
 {
     dword pa;
+    if(!cache_dmodel) return(mem_vread32(a));
     if(!cache_classify(a,&pa,DATAMEMO(a))) return(mem_vread32(a));
     return(dline_get(a,pa)->w[(pa>>2)&3]);
 }
@@ -148,6 +169,7 @@ dword cache_read32(dword a)
 dword cache_read16(dword a)
 {
     dword pa;
+    if(!cache_dmodel) return(mem_vread16(a));
     if(!cache_classify(a,&pa,DATAMEMO(a))) return(mem_vread16(a));
     return((dline_get(a,pa)->w[(pa>>2)&3]>>(16-8*(pa&2)))&0xffff);
 }
@@ -155,6 +177,7 @@ dword cache_read16(dword a)
 dword cache_read8(dword a)
 {
     dword pa;
+    if(!cache_dmodel) return(mem_vread8(a));
     if(!cache_classify(a,&pa,DATAMEMO(a))) return(mem_vread8(a));
     return((dline_get(a,pa)->w[(pa>>2)&3]>>(24-8*(pa&3)))&0xff);
 }
@@ -163,6 +186,7 @@ void cache_write32(dword a,dword v)
 {
     dword  pa;
     DLine *l;
+    if(!cache_dmodel) { mem_vwrite32(a,v); return; }
     if(!cache_classify(a,&pa,DATAMEMO(a))) { mem_vwrite32(a,v); return; }
     l=dline_get(a,pa);
     l->w[(pa>>2)&3]=v;
@@ -173,6 +197,7 @@ void cache_write16(dword a,dword v)
 {
     dword  pa,sh,*w;
     DLine *l;
+    if(!cache_dmodel) { mem_vwrite16(a,v); return; }
     if(!cache_classify(a,&pa,DATAMEMO(a))) { mem_vwrite16(a,v); return; }
     l=dline_get(a,pa);
     w=&l->w[(pa>>2)&3];
@@ -185,6 +210,7 @@ void cache_write8(dword a,dword v)
 {
     dword  pa,sh,*w;
     DLine *l;
+    if(!cache_dmodel) { mem_vwrite8(a,v); return; }
     if(!cache_classify(a,&pa,DATAMEMO(a))) { mem_vwrite8(a,v); return; }
     l=dline_get(a,pa);
     w=&l->w[(pa>>2)&3];
@@ -317,6 +343,11 @@ void cache_op(int op,dword a)
     fetch_base=1;
     /* Conservatively version every I-cache operation, including tag reads. */
     if(!(op&3)) igen[(a>>5)&511]=++iepoch;
+    if(!cache_dmodel && (op&3)==1)
+    { // no D-cache model: nothing is cached, every line reads invalid
+        if(op==0x05) TAGLO=taglo_make(0,0);
+        return;
+    }
     if(!cache_classify(a,&pa,DATAMEMO(a)))
     { // uncached addresses still select a line and give a tag
         if((a&0xE0000000)==0xA0000000 || (a&0xE0000000)==0x80000000) pa=a&0x1fffffff;
